@@ -23,6 +23,8 @@ namespace Clover
         static string lastMessage;
         static int repeatCount;      // 上一条消息已连续出现的总次数（含第一次）
         static bool diagnosticsEnabled;
+        static bool hooksBound;
+        internal static readonly FaultRecovery Recovery = new FaultRecovery();
 
         /// <summary>
         /// 正在关停。
@@ -52,9 +54,17 @@ namespace Clover
             }
             catch { }
 
+            lock (gate)
+            {
+                if (hooksBound) return;
+                hooksBound = true;
+            }
+
             // 1) 非界面线程未处理异常：进程即将终止，必须立刻还原系统状态
             AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
             {
+                ShuttingDown = true;
+                FileOps.RequestShutdown();
                 Hook(e.ExceptionObject as Exception, "AppDomain.UnhandledException");
                 try { CrashGuard.RecordCrash(); } catch { }
                 TaskbarVisibility.RestoreSystemState("未处理异常");
@@ -74,7 +84,7 @@ namespace Clover
             };
         }
 
-        public static void Bind(Application app)
+        public static void Bind(Application app, Action stop = null)
         {
             app.DispatcherUnhandledException += delegate(object sender, DispatcherUnhandledExceptionEventArgs e)
             {
@@ -89,16 +99,24 @@ namespace Clover
                     return;
                 }
 
-                Hook(e.Exception, "DispatcherUnhandledException");
-                try { CrashGuard.RecordCrash(); } catch { }
-                // 界面线程异常：先把系统状态放回来，再决定是否继续
-                TaskbarVisibility.RestoreSystemState("界面线程未处理异常");
-                e.Handled = true; // 不让程序直接退出
-                try
-                {
-                    MessageBox.Show(AppBrand.Text("四叶草出错了，详细信息已写入 config\\error.log，程序会继续运行。"), AppBrand.Text("四叶草"));
-                }
-                catch { }
+                e.Handled = true;
+                ShuttingDown = true;
+                FileOps.RequestShutdown();
+                Recovery.Handle(
+                    delegate { Hook(e.Exception, "DispatcherUnhandledException"); CrashGuard.RecordCrash(); },
+                    stop,
+                    delegate { TaskbarVisibility.RestoreSystemState("界面线程未处理异常"); },
+                    FaultRecovery.ChooseRestart,
+                    delegate
+                    {
+                        try { app.Shutdown(1); }
+                        catch (Exception ex)
+                        {
+                            Hook(ex, "异常后关闭失败");
+                            TaskbarVisibility.RestoreSystemState("异常后强制退出");
+                            Environment.Exit(1);
+                        }
+                    });
             };
         }
 

@@ -18,17 +18,8 @@ namespace Clover
     ///
     /// ── 还原怎么实现 ──
     ///
-    /// 用 `SHFileOperation` 的 `FOF_ALLOWUNDO` 反向操作是不行的（没有"从回收站取回"的 API）。
-    /// 实际做法是调 Shell 的「还原」动词：
-    ///   `Shell.Application` 命名空间的 `NameSpace(10).Items()` 里找对应项，
-    ///   调 `InvokeVerb("还原")` / `InvokeVerb("Restore")`。
-    ///
-    /// 但这条路依赖本地化动词名，不稳。**更可靠的做法是记录原路径**，
-    /// 用 `SHFileOperation` 的 `FO_MOVE` 从 `$Recycle.Bin` 移回 —— 但那要解析
-    /// 回收站的 `$I` 元数据文件，复杂且易错。
-    ///
-    /// 本实现用 **Shell.Application 的 InvokeVerb**，并同时尝试中英文动词名；
-    /// 失败时提示用户去回收站手动还原（不让「撤销」变成假按钮）。
+    /// 只使用本次删除的 $I 元数据回执定位具体 Shell 项，调用 canonical undelete。
+    /// 后台 STA 请求、有限核对实际结果，绝不按显示名匹配历史同名文件。
     /// </summary>
     class UndoBar
     {
@@ -293,83 +284,38 @@ namespace Clover
         // ========== 撤销实现 ==========
 
         /// <summary>
-        /// 尝试把一批路径从回收站还原。
-        ///
-        /// 返回还原成功的数量。失败的项目调用方负责提示。
+        /// 精确回执在后台还原；五秒超时只报告未确认，且不继续发出批量请求。
         /// </summary>
-        public static int RestoreFromRecycleBin(List<string> paths)
+        public static void RestoreReceiptsAsync(List<RecycleReceipt> receipts, Dispatcher dispatcher, Action<RecycleRestore.Result> completed, Action<RecycleRestore.Result> persist = null)
         {
-            int ok = 0;
-            if (paths == null || paths.Count == 0) return 0;
-
-            try
+            receipts = receipts == null ? new List<RecycleReceipt>() : new List<RecycleReceipt>(receipts);
+            int delivered = 0;
+            System.Threading.Timer watchdog = null;
+            Action<RecycleRestore.Result> deliver = delegate(RecycleRestore.Result result)
             {
-                Type shellType = Type.GetTypeFromProgID("Shell.Application");
-                if (shellType == null) return 0;
-
-                object shell = Activator.CreateInstance(shellType);
-                if (shell == null) return 0;
-
-                // NameSpace(10) = 回收站
-                object bin = shellType.InvokeMember("NameSpace",
-                    System.Reflection.BindingFlags.InvokeMethod, null, shell,
-                    new object[] { 10 });
-                if (bin == null) return 0;
-
-                object items = bin.GetType().InvokeMember("Items",
-                    System.Reflection.BindingFlags.InvokeMethod, null, bin, null);
-                if (items == null) return 0;
-
-                int count = Convert.ToInt32(items.GetType().InvokeMember("Count",
-                    System.Reflection.BindingFlags.GetProperty, null, items, null));
-
-                // 建一个「文件名 → 原始路径」的反查表
-                HashSet<string> want = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string p in paths)
+                if (System.Threading.Interlocked.Exchange(ref delivered, 1) != 0) return;
+                if (watchdog != null) watchdog.Dispose();
+                try
                 {
-                    try { if (!string.IsNullOrEmpty(p)) want.Add(System.IO.Path.GetFileName(p)); }
-                    catch { }
+                    if (!dispatcher.HasShutdownStarted && !ErrorLog.ShuttingDown)
+                        dispatcher.BeginInvoke(new Action(delegate { if (!ErrorLog.ShuttingDown) completed(result); }));
                 }
-
-                for (int i = 0; i < count; i++)
-                {
-                    try
-                    {
-                        object item = items.GetType().InvokeMember("Item",
-                            System.Reflection.BindingFlags.InvokeMethod, null, items,
-                            new object[] { i });
-                        if (item == null) continue;
-
-                        string name = Convert.ToString(item.GetType().InvokeMember("Name",
-                            System.Reflection.BindingFlags.GetProperty, null, item, null));
-
-                        if (string.IsNullOrEmpty(name) || !want.Contains(name)) continue;
-
-                        // 尝试中英文动词（本地化差异）
-                        if (!InvokeVerb(item, "还原")) InvokeVerb(item, "Restore");
-                        ok++;
-                    }
-                    catch { }
-                }
-            }
-            catch (Exception ex)
+                catch { }
+            };
+            watchdog = new System.Threading.Timer(delegate
+            { deliver(new RecycleRestore.Result { Unconfirmed = receipts.Count }); }, null, 5000, System.Threading.Timeout.Infinite);
+            System.Threading.Tasks.Task<RecycleRestore.Result> task = FileOperationLifetime.RunStaAsync("回收站撤销", delegate
             {
-                Ui.LogError(ex, "从回收站还原");
-            }
-
-            return ok;
-        }
-
-        static bool InvokeVerb(object item, string verb)
-        {
-            try
+                RecycleRestore.Result result = RecycleRestore.Restore(receipts, delegate { return System.Threading.Volatile.Read(ref delivered) != 0; });
+                if (persist != null) persist(result);
+                return result;
+            });
+            task.ContinueWith(delegate(System.Threading.Tasks.Task<RecycleRestore.Result> done)
             {
-                item.GetType().InvokeMember("InvokeVerb",
-                    System.Reflection.BindingFlags.InvokeMethod, null, item,
-                    new object[] { verb });
-                return true;
-            }
-            catch { return false; }
+                if (done.IsFaulted) { Exception observed = done.Exception; }
+                deliver(done.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? done.Result
+                    : new RecycleRestore.Result { Unconfirmed = receipts.Count });
+            }, System.Threading.Tasks.TaskScheduler.Default);
         }
     }
 }

@@ -62,7 +62,7 @@ namespace Clover
                 catch { return 0; }
             });
 
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Workspace);
             dlg.Title = AppBrand.Text("四叶草 · 低价值清单");
             dlg.Width = 520;
             dlg.Height = 540;
@@ -73,7 +73,7 @@ namespace Clover
             dlg.Background = Ui.Bg;
             dlg.ResizeMode = ResizeMode.CanResize;
             // 不占任务栏（配置对话框）。配合 DialogChrome.Attach 去掉最小化按钮。
-            dlg.ShowInTaskbar = false;
+            dlg.ShowInTaskbar = true;
             dlg.MinWidth = 420;
             dlg.MinHeight = 340;
 
@@ -332,20 +332,10 @@ namespace Clover
             return b;
         }
 
-        /// <summary>显示（模态）。返回用户是否确认取消标记。</summary>
-        public bool ShowDialog()
+        internal void Show(Action<List<AppItem>> onConfirm)
         {
-            try
-            {
-                DialogChrome.Attach(dlg);
-                dlg.ShowDialog();
-                return selected.Count > 0;
-            }
-            catch (Exception ex)
-            {
-                Ui.LogError(ex, "显示低价值清单");
-                return false;
-            }
+            dlg.Closed += delegate { if (selected.Count > 0 && onConfirm != null) onConfirm(SelectedItems); };
+            AppWindows.ShowWorkspace("low-value", dlg);
         }
     }
 }

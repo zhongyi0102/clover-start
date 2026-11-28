@@ -47,6 +47,7 @@ namespace Clover
                 TestShellPath(root);
                 TestCacheInvalidation(root);
                 TestAsyncLoader();
+                TestWatchdogAndClear();
                 TestBoundedLru();
             }
             finally
@@ -356,6 +357,49 @@ namespace Clover
                 done.Close();
             }
             Console.WriteLine();
+        }
+
+        static void TestWatchdogAndClear()
+        {
+            using (ManualResetEvent entered = new ManualResetEvent(false))
+            using (ManualResetEvent release = new ManualResetEvent(false))
+            using (ManualResetEvent exited = new ManualResetEvent(false))
+            {
+                int loaded = 0, callbacks = 0;
+                FileIconWorker worker = new FileIconWorker(delegate(string key)
+                { Interlocked.Increment(ref loaded); entered.Set(); release.WaitOne(2000); exited.Set(); return null; }, 100);
+                worker.Enqueue("blocked", delegate { Interlocked.Increment(ref callbacks); });
+                Check(entered.WaitOne(1000), "应用图标共用超时STA工作器");
+                worker.Enqueue("queued", delegate { Interlocked.Increment(ref callbacks); });
+                Check(SpinWait.SpinUntil(delegate { return callbacks == 2; }, 1500), "应用图标超时排空当前和后续等待");
+                worker.ClearPending();
+                worker.Enqueue("after-scan", delegate { Interlocked.Increment(ref callbacks); });
+                Check(callbacks == 3 && loaded == 1, "重新扫描不重建卡死图标线程");
+                release.Set(); Check(exited.WaitOne(1000), "超时夹具可以释放");
+            }
+            using (ManualResetEvent entered = new ManualResetEvent(false))
+            using (ManualResetEvent release = new ManualResetEvent(false))
+            {
+                int oldCallbacks = 0, newCallbacks = 0, loads = 0;
+                FileIconWorker worker = new FileIconWorker(delegate(string key)
+                { if (Interlocked.Increment(ref loads) == 1) { entered.Set(); release.WaitOne(2000); } return null; }, 1500);
+                worker.Enqueue("same", delegate { Interlocked.Increment(ref oldCallbacks); });
+                Check(entered.WaitOne(1000), "重新扫描夹具正在取旧图标");
+                worker.ClearPending();
+                worker.Enqueue("same", delegate { Interlocked.Increment(ref newCallbacks); });
+                release.Set();
+                Check(SpinWait.SpinUntil(delegate { return newCallbacks == 1; }, 2000) && oldCallbacks == 0 && loads == 2,
+                    "清缓存后的同路径重新提取，不交付旧结果");
+            }
+            string source = Path.Combine(Path.GetTempPath(), "icon-fallback-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                File.WriteAllText(source, "test"); AppIcons.Clear();
+                System.Diagnostics.Stopwatch stopwatch = System.Diagnostics.Stopwatch.StartNew();
+                ImageSource placeholder = AppIcons.Get(source);
+                Check(placeholder == null && stopwatch.ElapsedMilliseconds < 200, "未命中同步图标入口立即兜底，不等磁盘或Shell");
+            }
+            finally { File.Delete(source); }
         }
 
         // ---------- 9. 有界 LRU ----------

@@ -37,7 +37,7 @@ namespace Clover
         /// <param name="targets">将被隐藏的应用（调用方已排除例外名单）</param>
         public BatchHidePreviewDialog(Window owner, string category, List<AppItem> targets)
         {
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Confirmation);
             dlg.Title = AppBrand.Text("四叶草 · 批量隐藏");
             dlg.Width = 460;
             dlg.Height = 520;

@@ -1,432 +1,360 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 
 namespace Clover
 {
-    /// <summary>
-    /// 用户文件的可核对移动：先复制并验证目标，再删除源。
-    ///
-    /// 安全约束：
-    ///   1. 目标必须预先不存在，绝不覆盖。
-    ///   2. 文件按字节大小核对；目录按完整相对路径 + 每个文件大小核对。
-    ///   3. 目标核对通过前绝不删除源。
-    ///   4. 删除源失败且源仍完整时，回滚新目标并返回失败。
-    ///   5. 目录含重解析点（链接/联接）时闭合失败，避免递归越界。
-    /// </summary>
+    /// <summary>Same-volume rename first; cross-volume transfers hold source identities,
+    /// compare SHA-256 and publish without replacement. Only held identities are removed.
+    /// Directory cleanup is not recursive: new children always remain.</summary>
     public static class VerifiedFileMove
     {
         public class Result
         {
             public bool Ok;
-            public string Target = "";
-            public string Message = "";
+            public string Target = "", Message = "";
             public bool SourceStillExists;
+            public bool TargetPublished, TargetVerified;
+            public string Identity = "", Fingerprint = "";
         }
-
-        class DirectorySnapshot
+        internal static Action<string, string> TestStage = delegate { };
+        internal static bool ForceCopyForTest = false;
+        sealed class Held : IDisposable
         {
-            public readonly HashSet<string> Directories =
-                new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            public readonly Dictionary<string, long> Files =
-                new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            internal string Relative, Hash;
+            internal SafeFileHandle Handle;
+            internal FileStream Stream;
+            internal ByHandle Info;
+            public void Dispose() { if (Stream != null) Stream.Dispose(); else if (Handle != null) Handle.Dispose(); }
         }
-
-        public static Result Move(string source, string target)
+        sealed class Tree : IDisposable
         {
-            Result r = new Result { Target = target ?? "" };
+            internal readonly List<Held> Files = new List<Held>(), Dirs = new List<Held>();
+            public void Dispose() { foreach (Held file in Files) file.Dispose(); for (int i = Dirs.Count - 1; i >= 0; i--) Dirs[i].Dispose(); }
+        }
+        public static Result Move(string source, string target) { return Transfer(source, target, true); }
+        public static Result Copy(string source, string target) { return Transfer(source, target, false); }
+        internal static Result MoveDirectoryMatching(string source, string target, string fingerprint)
+        { return Transfer(source, target, true, fingerprint); }
+        public static Result MoveMatching(string source, string target, string identity, string fingerprint)
+        {
+            if (string.IsNullOrEmpty(identity) || string.IsNullOrEmpty(fingerprint))
+                return new Result { Target = target, Message = "旧记录缺少身份或内容凭证，请手动核对；未移动" };
+            return Transfer(source, target, true, fingerprint, identity);
+        }
+        static string Identity(ByHandle info)
+        { return info.Volume + ":" + info.IndexHigh + ":" + info.IndexLow + ":" + info.Creation.dwHighDateTime + ":" + info.Creation.dwLowDateTime; }
+        static string Identity(Held held)
+        {
+            ByHandle info;
+            if (!GetFileInformationByHandle(held.Handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return Identity(info);
+        }
+        internal static string FingerprintDirectory(string path)
+        {
+            using (Tree tree = HoldTree(path, false)) return Fingerprint(tree);
+        }
+        static string Fingerprint(Tree tree)
+        {
+                List<string> values = new List<string>();
+                foreach (Held dir in tree.Dirs) values.Add("D:" + dir.Relative);
+                foreach (Held file in tree.Files) values.Add("F:" + file.Relative + ":" + file.Hash);
+                values.Sort(StringComparer.Ordinal);
+                using (SHA256 sha = SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", values.ToArray()))));
+        }
+        static Result Transfer(string source, string target, bool move, string expectedFingerprint = null, string expectedIdentity = null)
+        {
+            Result result = new Result { Target = target ?? "" };
+            FileOperationLifetime.Scope scope = null;
             try
             {
-                if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(target))
-                    return Fail(r, "源路径或目标路径为空", source);
-
-                string src = Path.GetFullPath(source);
-                string dst = Path.GetFullPath(target);
-                r.Target = dst;
-
-                if (string.Equals(src.TrimEnd('\\'), dst.TrimEnd('\\'),
-                    StringComparison.OrdinalIgnoreCase))
-                    return Fail(r, "源路径与目标路径相同", src);
-
-                if (File.Exists(dst) || Directory.Exists(dst))
-                    return Fail(r, "目标已存在，未覆盖：" + dst, src);
-
-                if (File.Exists(src)) return MoveFile(src, dst, r);
-                if (Directory.Exists(src)) return MoveDirectory(src, dst, r);
-                return Fail(r, "源文件不存在：" + src, src);
-            }
-            catch (Exception ex)
-            {
-                return Fail(r, ex.Message, source);
-            }
-        }
-
-        /// <summary>
-        /// 核对式**复制**：目标完整发布后才算成功，**源文件永不删除**。
-        ///
-        /// ── 与 Move 的区别 ──
-        ///
-        /// `Move` = 复制 + 核对 + 删源；`Copy` = 复制 + 核对，到核对为止。
-        /// 两者共用同一套「临时副本 → 核对 → 原子发布 → 再核对」的保证，
-        /// 所以复制出来的目标与源在字节级一致（目录按完整清单核对）。
-        ///
-        /// ── 为什么需要它 ──
-        ///
-        /// 「桌面文件」页拖入改成复制语义：用户把桌面上的文件拖进面板，
-        /// 原文件必须留在桌面（那是他的工作区），面板里只是多一份。
-        /// 用 Move 会把桌面上的文件搬走 —— 用户会以为文件丢了。
-        ///
-        /// ── 失败语义 ──
-        ///
-        /// 任何一步核对失败都清理临时文件、返回失败，**源始终完好**。
-        /// 目标一旦发布就不自动删除（避免并发替换时误删外部文件）。
-        /// </summary>
-        public static Result Copy(string source, string target)
-        {
-            Result r = new Result { Target = target ?? "" };
-            try
-            {
-                if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(target))
-                    return Fail(r, "源路径或目标路径为空", source);
-
-                string src = Path.GetFullPath(source);
-                string dst = Path.GetFullPath(target);
-                r.Target = dst;
-
-                if (string.Equals(src.TrimEnd('\\'), dst.TrimEnd('\\'),
-                    StringComparison.OrdinalIgnoreCase))
-                    return Fail(r, "源路径与目标路径相同", src);
-
-                if (File.Exists(dst) || Directory.Exists(dst))
-                    return Fail(r, "目标已存在，未覆盖：" + dst, src);
-
-                if (File.Exists(src)) return CopyFile(src, dst, r);
-                if (Directory.Exists(src)) return CopyDirectoryVerified(src, dst, r);
-                return Fail(r, "源文件不存在：" + src, src);
-            }
-            catch (Exception ex)
-            {
-                return Fail(r, ex.Message, source);
-            }
-        }
-
-        static Result CopyFile(string src, string dst, Result r)
-        {
-            long sourceSize = new FileInfo(src).Length;
-            string temp = TempPathBeside(dst);
-            try
-            {
-                string parent = Path.GetDirectoryName(dst);
-                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-
-                File.Copy(src, temp, false);
-                if (!VerifyFile(temp, sourceSize))
+                scope = FileOperationLifetime.Enter((move ? "移动 " : "复制 ") + source + " → " + target);
+                string src = Path.GetFullPath(source), dst = Path.GetFullPath(target); result.Target = dst;
+                if (string.Equals(src.TrimEnd('\\'), dst.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw new IOException("源路径与目标路径相同");
+                if (dst.StartsWith(src.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) throw new IOException("目标位于源文件夹内部");
+                ValidateAncestors(src); ValidateAncestors(dst);
+                if (Exists(dst)) throw new IOException("目标已存在，未覆盖：" + dst);
+                bool folder = Directory.Exists(src);
+                if (!folder && !File.Exists(src)) throw new FileNotFoundException("源项目已不存在", src);
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)); CheckCanceled();
+                if (move && !ForceCopyForTest && expectedFingerprint == null)
                 {
-                    CleanupFile(temp);
-                    return Fail(r, "目标临时文件核对失败，未发布", src);
-                }
-
-                // 复制期间源可能被其他程序改动 —— 与 Move 一样要拦下来，
-                // 否则"复制的到底是不是我看到的那个文件"没法保证。
-                if (!VerifyFile(src, sourceSize))
-                {
-                    CleanupFile(temp);
-                    return Fail(r, "复制期间源文件发生变化，未发布目标", src);
-                }
-
-                File.Move(temp, dst);
-
-                if (!VerifyFile(dst, sourceSize))
-                    return Fail(r, "目标文件发布后核对失败，请检查目标：" + dst, src);
-
-                // ★ 与 Move 唯一的区别：到这里就结束，不删源。
-                r.Ok = true;
-                r.SourceStillExists = true;
-                return r;
-            }
-            catch (Exception ex)
-            {
-                CleanupFile(temp);
-                return Fail(r, ex.Message, src);
-            }
-        }
-
-        static Result CopyDirectoryVerified(string src, string dst, Result r)
-        {
-            DirectorySnapshot snapshot;
-            string snapshotError;
-            if (!TrySnapshot(src, out snapshot, out snapshotError))
-                return Fail(r, snapshotError, src);
-
-            string temp = TempPathBeside(dst);
-            try
-            {
-                CopyDirectory(src, temp, snapshot);
-                if (!VerifyDirectory(temp, snapshot))
-                {
-                    CleanupDirectory(temp);
-                    return Fail(r, "目标临时文件夹核对失败，未发布", src);
-                }
-
-                // 复制期间源目录可能新增/修改文件
-                if (!VerifyDirectory(src, snapshot))
-                {
-                    CleanupDirectory(temp);
-                    return Fail(r, "复制期间源文件夹发生变化，未发布目标", src);
-                }
-
-                Directory.Move(temp, dst);
-
-                if (!VerifyDirectory(dst, snapshot))
-                    return Fail(r, "目标文件夹发布后核对失败，请检查目标：" + dst, src);
-
-                // ★ 不删源。
-                r.Ok = true;
-                r.SourceStillExists = true;
-                return r;
-            }
-            catch (Exception ex)
-            {
-                CleanupDirectory(temp);
-                return Fail(r, ex.Message, src);
-            }
-        }
-
-        static Result MoveFile(string src, string dst, Result r)
-        {
-            long sourceSize = new FileInfo(src).Length;
-            string temp = TempPathBeside(dst);
-            bool published = false;
-            try
-            {
-                string parent = Path.GetDirectoryName(dst);
-                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-
-                File.Copy(src, temp, false);
-                if (!VerifyFile(temp, sourceSize))
-                {
-                    CleanupFile(temp);
-                    return Fail(r, "目标临时文件核对失败，源文件保持原位", src);
-                }
-
-                // 复制期间源文件可能被其他程序改动；删除前再核对一次。
-                if (!VerifyFile(src, sourceSize))
-                {
-                    CleanupFile(temp);
-                    return Fail(r, "复制期间源文件发生变化，未删除源文件", src);
-                }
-
-                // 最后一步才发布最终目标；若同名路径被并发占用，源不动。
-                File.Move(temp, dst);
-                published = true;
-                if (!VerifyFile(dst, sourceSize))
-                    return Fail(r, "目标文件发布后核对失败；源文件保留，请检查目标：" + dst, src);
-
-                try { File.Delete(src); }
-                catch (Exception ex)
-                {
-                    // 最终目标一旦发布就不自动删除，避免并发替换时误删外部文件。
-                    return Fail(r, "目标已核对，但源文件删除失败；源和目标均保留：" + ex.Message, src);
-                }
-
-                if (File.Exists(src))
-                    return Fail(r, "源文件仍存在；源和目标均保留", src);
-
-                if (!VerifyFile(dst, sourceSize))
-                    return Fail(r, "移动后目标文件核对失败", src);
-
-                r.Ok = true;
-                r.SourceStillExists = false;
-                return r;
-            }
-            catch (Exception ex)
-            {
-                CleanupFile(temp);
-                return Fail(r,
-                    published ? "目标已发布，后续步骤失败；源和目标均保留：" + ex.Message : ex.Message,
-                    src);
-            }
-        }
-
-        static Result MoveDirectory(string src, string dst, Result r)
-        {
-            DirectorySnapshot snapshot;
-            string snapshotError;
-            if (!TrySnapshot(src, out snapshot, out snapshotError))
-                return Fail(r, snapshotError, src);
-
-            string temp = TempPathBeside(dst);
-            bool published = false;
-            try
-            {
-                CopyDirectory(src, temp, snapshot);
-                if (!VerifyDirectory(temp, snapshot))
-                {
-                    CleanupDirectory(temp);
-                    return Fail(r, "目标临时文件夹核对失败，源文件夹保持原位", src);
-                }
-
-                // 复制期间源目录可能新增/修改文件；源快照不一致时不删除。
-                if (!VerifyDirectory(src, snapshot))
-                {
-                    CleanupDirectory(temp);
-                    return Fail(r, "复制期间源文件夹发生变化，未删除源文件夹", src);
-                }
-
-                Directory.Move(temp, dst);
-                published = true;
-                if (!VerifyDirectory(dst, snapshot))
-                    return Fail(r, "目标文件夹发布后核对失败；源文件夹保留，请检查目标：" + dst, src);
-
-                try { Directory.Delete(src, true); }
-                catch (Exception ex)
-                {
-                    // 最终目标一旦发布就不自动删除；失败时保留两份，避免误删。
-                    return Fail(r, "目标已核对，但源文件夹删除失败；源和目标均保留：" + ex.Message, src);
-                }
-
-                if (Directory.Exists(src))
-                    return Fail(r, "源文件夹仍存在；源和目标均保留", src);
-
-                if (!VerifyDirectory(dst, snapshot))
-                    return Fail(r, "移动后目标文件夹核对失败", src);
-
-                r.Ok = true;
-                r.SourceStillExists = false;
-                return r;
-            }
-            catch (Exception ex)
-            {
-                CleanupDirectory(temp);
-                return Fail(r,
-                    published ? "目标已发布，后续步骤失败；源和目标均保留：" + ex.Message : ex.Message,
-                    src);
-            }
-        }
-
-        static bool TrySnapshot(string root, out DirectorySnapshot snapshot, out string error)
-        {
-            snapshot = new DirectorySnapshot();
-            error = "";
-            try
-            {
-                string fullRoot = Path.GetFullPath(root).TrimEnd('\\');
-                if ((File.GetAttributes(fullRoot) & FileAttributes.ReparsePoint) != 0)
-                {
-                    error = "源文件夹是链接/联接，未移动：" + root;
-                    return false;
-                }
-
-                Queue<string> pending = new Queue<string>();
-                pending.Enqueue(fullRoot);
-                while (pending.Count > 0)
-                {
-                    string dir = pending.Dequeue();
-                    foreach (string sub in Directory.GetDirectories(dir))
+                    if (folder) CheckTreeLinks(src);
+                    string before;
+                    int code;
+                    // Permit the rename but retain a handle to the exact source identity.
+                    using (SafeFileHandle handle = CreateFile(src, 0x80000000u, 5u, IntPtr.Zero, 3, 0x00200000u | (folder ? 0x02000000u : 0), IntPtr.Zero))
                     {
-                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                        ByHandle info;
+                        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                        before = Identity(info);
+                        if (MoveFileEx(src, dst, 0))
                         {
-                            error = "文件夹内含链接/联接，未移动：" + sub;
-                            return false;
+                            result.Ok = result.TargetPublished = true;
+                            // Unsupported/large trees remain moved but cannot be automatically undone.
+                            try
+                            {
+                                if (folder) using (Tree tree = HoldTree(dst, false))
+                                { Verify(before, Identity(tree.Dirs[0])); result.Identity = before; result.Fingerprint = Fingerprint(tree); }
+                                else using (Held file = HoldFile(dst, "", false))
+                                { Verify(before, Identity(file)); result.Identity = before; result.Fingerprint = file.Hash; }
+                                result.TargetVerified = true;
+                            }
+                            catch (Exception ex) { result.Message = "已移动；自动还原凭证未建立：" + ex.Message; }
+                            return result;
                         }
-                        string rel = Relative(fullRoot, sub);
-                        snapshot.Directories.Add(rel);
-                        pending.Enqueue(sub);
+                        code = Marshal.GetLastWin32Error();
                     }
-
-                    foreach (string file in Directory.GetFiles(dir))
+                    // Only ERROR_NOT_SAME_DEVICE allows copy. Access/lock/conflict failures never retry.
+                    if (code != 17) throw new Win32Exception(code);
+                }
+                if (folder) TransferDirectory(src, dst, move, expectedFingerprint, expectedIdentity, result);
+                else TransferFile(src, dst, move, expectedFingerprint, expectedIdentity, result);
+                result.Ok = true; result.SourceStillExists = !move; return result;
+            }
+            catch (Exception ex)
+            {
+                if (scope != null) scope.Fail(); result.Message = ex.Message;
+                if (result.TargetPublished) result.Message += "\r\n源：" + source + "\r\n目标：" + result.Target;
+                try { result.SourceStillExists = Exists(source); } catch { result.SourceStillExists = true; }
+                return result;
+            }
+            finally { if (scope != null) scope.Dispose(); }
+        }
+        static void TransferFile(string src, string dst, bool move, string expectedFingerprint, string expectedIdentity, Result result)
+        {
+            string temp = Temp(dst); bool published = false;
+            try
+            {
+                using (Held source = HoldFile(src, "", move))
+                {
+                    if (expectedIdentity != null) Verify(expectedIdentity, Identity(source));
+                    if (expectedFingerprint != null) Verify(expectedFingerprint, source.Hash);
+                    CopyLocked(source, temp); TestStage("copied", temp);
+                    using (Held copied = HoldFile(temp, "", false)) Verify(source.Hash, copied.Hash);
+                    string publishedIdentity = ReadIdentity(temp);
+                    CheckCanceled(); File.Move(temp, dst); published = result.TargetPublished = true;
+                    using (Held target = HoldFile(dst, "", false))
                     {
-                        if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
-                        {
-                            error = "文件夹内含文件链接，未移动：" + file;
-                            return false;
-                        }
-                        snapshot.Files[Relative(fullRoot, file)] = new FileInfo(file).Length;
+                        Verify(publishedIdentity, Identity(target));
+                        Verify(source.Hash, target.Hash);
+                        result.TargetVerified = true; result.Identity = Identity(target); result.Fingerprint = target.Hash;
+                        TestStage("published", dst); CheckCanceled();
+                        if ((source.Info.Attributes & 1) != 0) File.SetAttributes(dst, File.GetAttributes(dst) | FileAttributes.ReadOnly);
+                        if (move) DeleteHeld(source);
                     }
                 }
-                return true;
             }
-            catch (Exception ex)
-            {
-                error = "读取源文件夹失败：" + ex.Message;
-                return false;
-            }
+            catch (Exception ex) { throw new IOException((published ? "目标已发布，源项目未全部移除，请核对两处；" : "未发布目标，源项目保留；") + ex.Message, ex); }
+            finally { if (!published) CleanupTemp(temp); }
         }
-
-        static void CopyDirectory(string src, string dst, DirectorySnapshot snapshot)
+        static void TransferDirectory(string src, string dst, bool move, string expectedFingerprint, string expectedIdentity, Result result)
         {
-            Directory.CreateDirectory(dst);
-            foreach (string rel in snapshot.Directories)
-                Directory.CreateDirectory(Path.Combine(dst, rel));
-            foreach (KeyValuePair<string, long> file in snapshot.Files)
-                File.Copy(Path.Combine(src, file.Key), Path.Combine(dst, file.Key), false);
+            string temp = Temp(dst); bool published = false;
+            try
+            {
+                using (Tree source = HoldTree(src, move))
+                {
+                    if (expectedIdentity != null) Verify(expectedIdentity, Identity(source.Dirs[0]));
+                    if (expectedFingerprint != null) Verify(expectedFingerprint, Fingerprint(source));
+                    Directory.CreateDirectory(temp);
+                    foreach (Held dir in source.Dirs) Directory.CreateDirectory(Path.Combine(temp, dir.Relative));
+                    foreach (Held file in source.Files) { CheckCanceled(); CopyLocked(file, Path.Combine(temp, file.Relative)); }
+                    TestStage("copied", temp);
+                    using (Tree copied = HoldTree(temp, false)) VerifyTrees(source, copied);
+                    string publishedIdentity = ReadIdentity(temp, true);
+                    CheckCanceled(); Directory.Move(temp, dst); published = result.TargetPublished = true;
+                    using (Tree target = HoldTree(dst, false))
+                    {
+                        Verify(publishedIdentity, Identity(target.Dirs[0]));
+                        VerifyTrees(source, target);
+                        result.TargetVerified = true; result.Identity = Identity(target.Dirs[0]); result.Fingerprint = Fingerprint(target);
+                        TestStage("published", dst); CheckCanceled();
+                        foreach (Held file in source.Files)
+                            if ((file.Info.Attributes & 1) != 0) File.SetAttributes(Path.Combine(dst, file.Relative), File.GetAttributes(Path.Combine(dst, file.Relative)) | FileAttributes.ReadOnly);
+                        if (move)
+                        {
+                            foreach (Held file in source.Files) { CheckCanceled(); DeleteHeld(file); file.Dispose(); }
+                            for (int i = source.Dirs.Count - 1; i >= 0; i--)
+                            { CheckCanceled(); DeleteHeld(source.Dirs[i]); source.Dirs[i].Dispose(); }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { throw new IOException((published ? "目标已发布，源目录可能仍有未移动内容，请核对两处；" : "未发布目标，源目录保留；") + ex.Message, ex); }
+            finally { if (!published) CleanupTemp(temp); }
         }
-
-        static bool VerifyDirectory(string root, DirectorySnapshot snapshot)
+        static Held HoldFile(string path, string relative, bool delete)
+        {
+            SafeFileHandle handle = Open(path, delete, false);
+            try
+            {
+                ByHandle info;
+                if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                // A plain stream copy cannot preserve EFS or named streams. Refuse instead of silently losing them.
+                if ((info.Attributes & 0x4000) != 0) throw new IOException("加密文件不使用跨卷复制，请用资源管理器处理");
+                CheckNamedStreams(path);
+                Held held = new Held { Handle = handle, Stream = new FileStream(handle, FileAccess.Read), Relative = relative, Info = info };
+                try { held.Hash = Hash(held.Stream); return held; } catch { held.Dispose(); throw; }
+            }
+            catch { handle.Dispose(); throw; }
+        }
+        static string ReadIdentity(string path, bool directory = false)
+        {
+            using (SafeFileHandle handle = Open(path, false, directory))
+            {
+                ByHandle info;
+                if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return Identity(info);
+            }
+        }
+        static Tree HoldTree(string root, bool delete)
+        {
+            Tree tree = new Tree();
+            try
+            {
+                Queue<string> paths = new Queue<string>(); paths.Enqueue("");
+                while (paths.Count > 0)
+                {
+                    CheckCanceled(); string relative = paths.Dequeue(), full = Path.Combine(root, relative);
+                    tree.Dirs.Add(new Held { Handle = Open(full, delete, true), Relative = relative });
+                    CheckNamedStreams(full);
+                    foreach (string dir in Directory.GetDirectories(full)) paths.Enqueue(Relative(root, dir));
+                    foreach (string file in Directory.GetFiles(full))
+                    {
+                        if (tree.Dirs.Count + tree.Files.Count >= 4096) throw new IOException("跨卷目录超过4096项，未移动；请分批处理");
+                        tree.Files.Add(HoldFile(file, Relative(root, file), delete));
+                    }
+                    if (tree.Dirs.Count + tree.Files.Count >= 4096) throw new IOException("跨卷目录超过4096项，未移动；请分批处理");
+                }
+                return tree;
+            }
+            catch { tree.Dispose(); throw; }
+        }
+        static SafeFileHandle Open(string path, bool delete, bool directory)
+        {
+            SafeFileHandle handle = CreateFile(path, 0x80000000u | (delete ? 0x10000u : 0), directory ? 3u : 1u,
+                IntPtr.Zero, 3, 0x00200000u | (directory ? 0x02000000u : 0), IntPtr.Zero);
+            if (handle.IsInvalid) { int code = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(code); }
+            ByHandle info;
+            if (!GetFileInformationByHandle(handle, out info) || (info.Attributes & 0x400) != 0)
+            { handle.Dispose(); throw new IOException("项目是链接/联接或无法确认身份，未处理：" + path); }
+            return handle;
+        }
+        static void DeleteHeld(Held held)
+        { if (!SetFileInformationByHandle(held.Handle, 4, new byte[] { 1 }, 1)) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        static void CopyLocked(Held source, string target)
+        {
+            source.Stream.Position = 0;
+            using (FileStream output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+            {
+                byte[] buffer = new byte[65536]; int count;
+                while ((count = source.Stream.Read(buffer, 0, buffer.Length)) != 0) { CheckCanceled(); output.Write(buffer, 0, count); }
+                output.Flush(true);
+                ByHandle info = source.Info;
+                if (!SetFileTime(output.SafeFileHandle, ref info.Creation, ref info.Access, ref info.Write)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            // Keep normal file display semantics; readonly is applied after verification/publication.
+            uint attributes = source.Info.Attributes & 0x2026u;
+            File.SetAttributes(target, attributes == 0 ? FileAttributes.Normal : (FileAttributes)attributes);
+        }
+        static string Hash(FileStream stream)
+        {
+            stream.Position = 0;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] buffer = new byte[65536]; int count;
+                while ((count = stream.Read(buffer, 0, buffer.Length)) != 0) { CheckCanceled(); sha.TransformBlock(buffer, 0, count, buffer, 0); }
+                sha.TransformFinalBlock(new byte[0], 0, 0); return Convert.ToBase64String(sha.Hash);
+            }
+        }
+        static void Verify(string expected, string actual) { if (expected != actual) throw new IOException("内容校验不一致，不删除源项目"); }
+        static void VerifyTrees(Tree source, Tree target)
+        {
+            if (source.Dirs.Count != target.Dirs.Count || source.Files.Count != target.Files.Count) throw new IOException("目录清单不一致");
+            Dictionary<string, string> files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Held file in target.Files) files.Add(file.Relative, file.Hash); foreach (Held dir in target.Dirs) dirs.Add(dir.Relative);
+            foreach (Held file in source.Files) { string hash; if (!files.TryGetValue(file.Relative, out hash)) throw new IOException("目标缺少文件"); Verify(file.Hash, hash); }
+            foreach (Held dir in source.Dirs) if (!dirs.Contains(dir.Relative)) throw new IOException("目标缺少目录");
+        }
+        internal static void ValidateAncestors(string path)
+        {
+            string cursor = Path.GetFullPath(path);
+            while (!string.IsNullOrEmpty(cursor))
+            {
+                if (Exists(cursor) && (File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0) throw new IOException("路径包含链接/联接，未处理：" + cursor);
+                cursor = Path.GetDirectoryName(cursor);
+            }
+        }
+        static void CheckTreeLinks(string root)
+        {
+            Queue<string> dirs = new Queue<string>(); dirs.Enqueue(root);
+            while (dirs.Count > 0)
+            {
+                CheckCanceled(); string dir = dirs.Dequeue();
+                foreach (string path in Directory.GetFileSystemEntries(dir))
+                { FileAttributes a = File.GetAttributes(path); if ((a & FileAttributes.ReparsePoint) != 0) throw new IOException("目录包含链接/联接，未移动"); if ((a & FileAttributes.Directory) != 0) dirs.Enqueue(path); }
+            }
+        }
+        static string Relative(string root, string path) { return path.Substring(root.TrimEnd('\\').Length + 1); }
+        static bool Exists(string path) { return File.Exists(path) || Directory.Exists(path); }
+        static string Temp(string dst) { return Path.Combine(Path.GetDirectoryName(dst), ".clover-move-" + Guid.NewGuid().ToString("N")); }
+        static void CheckCanceled() { if (FileOperationLifetime.CancellationRequested) throw new OperationCanceledException("操作已停止，未处理项目保留原处"); }
+        static void CleanupTemp(string path)
         {
             try
             {
-                if (!Directory.Exists(root)) return false;
-                foreach (string rel in snapshot.Directories)
-                    if (!Directory.Exists(Path.Combine(root, rel))) return false;
-                foreach (KeyValuePair<string, long> file in snapshot.Files)
-                    if (!VerifyFile(Path.Combine(root, file.Key), file.Value)) return false;
-
-                int actualFiles = Directory.GetFiles(root, "*", SearchOption.AllDirectories).Length;
-                int actualDirs = Directory.GetDirectories(root, "*", SearchOption.AllDirectories).Length;
-                return actualFiles == snapshot.Files.Count
-                    && actualDirs == snapshot.Directories.Count;
+                if (!Exists(path)) return;
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+                if (File.Exists(path)) { File.Delete(path); return; } if (!Directory.Exists(path)) return;
+                List<string> dirs = new List<string>(); Queue<string> todo = new Queue<string>(); todo.Enqueue(path);
+                while (todo.Count > 0)
+                {
+                    string dir = todo.Dequeue(); dirs.Add(dir);
+                    foreach (string entry in Directory.GetFileSystemEntries(dir))
+                    { FileAttributes a = File.GetAttributes(entry); if ((a & FileAttributes.ReparsePoint) != 0) continue; if ((a & FileAttributes.Directory) != 0) todo.Enqueue(entry); else File.Delete(entry); }
+                }
+                for (int i = dirs.Count - 1; i >= 0; i--) Directory.Delete(dirs[i], false);
             }
-            catch { return false; }
+            catch { }
         }
-
-        static bool VerifyFile(string path, long expectedSize)
+        [StructLayout(LayoutKind.Sequential)] struct ByHandle
         {
-            try { return File.Exists(path) && new FileInfo(path).Length == expectedSize; }
-            catch { return false; }
+            internal uint Attributes; internal System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
+            internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
         }
-
-        static string Relative(string root, string path)
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct StreamData
+        { internal long Size; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)] internal string Name; }
+        static void CheckNamedStreams(string path)
         {
-            string full = Path.GetFullPath(path);
-            string prefix = root.TrimEnd('\\') + Path.DirectorySeparatorChar;
-            if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("路径越出源文件夹：" + path);
-            return full.Substring(prefix.Length);
-        }
-
-        static string TempPathBeside(string target)
-        {
-            string parent = Path.GetDirectoryName(target);
-            string name = Path.GetFileName(target);
-            if (string.IsNullOrEmpty(parent)) throw new IOException("目标目录无效：" + target);
-
-            for (int i = 0; i < 100; i++)
+            StreamData data;
+            IntPtr find = FindFirstStream(path, 0, out data, 0);
+            if (find == new IntPtr(-1))
             {
-                string temp = Path.Combine(parent,
-                    ".clover-move-" + Guid.NewGuid().ToString("N") + "-" + name);
-                if (!File.Exists(temp) && !Directory.Exists(temp)) return temp;
+                int error = Marshal.GetLastWin32Error();
+                if (error == 38 || error == 87 || error == 1) return; // no streams or filesystem does not support them
+                throw new Win32Exception(error);
             }
-            throw new IOException("无法分配安全临时路径");
+            try
+            {
+                do { if (data.Name != "::$DATA") throw new IOException("文件含附加数据流，不使用跨卷复制，请用资源管理器处理"); }
+                while (FindNextStream(find, out data));
+                int error = Marshal.GetLastWin32Error(); if (error != 38) throw new Win32Exception(error);
+            }
+            finally { FindClose(find); }
         }
-
-        static Result Fail(Result r, string message, string source)
-        {
-            r.Ok = false;
-            r.Message = message ?? "移动失败";
-            try { r.SourceStillExists = File.Exists(source) || Directory.Exists(source); }
-            catch { r.SourceStillExists = true; }
-            return r;
-        }
-
-        static void CleanupFile(string path)
-        {
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
-        }
-
-        static void CleanupDirectory(string path)
-        {
-            try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
-        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandle info);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, byte[] data, uint size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveFileEx(string source, string target, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileTime(SafeFileHandle handle, ref System.Runtime.InteropServices.ComTypes.FILETIME creation, ref System.Runtime.InteropServices.ComTypes.FILETIME access, ref System.Runtime.InteropServices.ComTypes.FILETIME write);
+        [DllImport("kernel32.dll", EntryPoint = "FindFirstStreamW", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindFirstStream(string path, int level, out StreamData data, uint flags);
+        [DllImport("kernel32.dll", EntryPoint = "FindNextStreamW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool FindNextStream(IntPtr find, out StreamData data);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool FindClose(IntPtr find);
     }
 }

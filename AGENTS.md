@@ -94,7 +94,17 @@ install.ps1      创建开机自启
 - **`tests\run-tests.ps1` 里新增套件**要同时加 `Invoke-Suite` 调用，否则不会被跑到
 - 隐藏语义（`AppItem.Hidden`）是「不在任何分类里显示」，任何列表渲染都要过滤它
 
-## 提交前自检
+## 全局窗口交互约定（2026-11-18，覆盖旧“长期窗口仅关闭”规则）
+
+- 所有新普通窗口必须通过 `AppWindows.Create(AppWindowKind)`，禁止直接 `new Window`；专用主面板、悬浮按钮、迷你任务栏必须登记 `Overlay`，故障恢复登记 `Recovery`。
+- 长期设置、管理、外观使用 `Workspace`：单例非模态、任务栏可找回、完整最小化／最大化／还原、系统贴靠；不得继承隐藏悬浮窗口的 Topmost Owner。
+- 新增多分类设置复用缓存页导航；返回保留输入、筛选、选择、滚动。添加／编辑优先宿主内页面，未保存先确认，长任务保留结果核对及安全收尾。
+- 短确认使用 `Confirmation` 或宿主的 `AppDialogs.ConfirmAsync`；危险操作取消默认，长详情可选择复制。原生文件选择器与最小故障恢复为明确例外。
+- Esc由内向外处理：菜单／下拉／搜索／编辑先处理，禁止窗口 PreviewKeyDown 抢先关闭；业务忙碌与待核对关闭保护不得移除。
+- WPF UI 4.3.0及支持DLL固定在 `vendor/wpf-ui`，构建和UI测试核SHA256并嵌入EXE；禁止引到core、运行时下载或写用户目录加载DLL。
+- 新窗口须扩展 `WindowInteractionTest` 的行为覆盖；兼容层不得添加吞最小化／最大化或强行解禁模态Owner的钩子。
+
+## 提交前自检命令
 
 ```powershell
 # 1. 编译

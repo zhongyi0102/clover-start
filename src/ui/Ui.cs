@@ -10,6 +10,7 @@ namespace Clover
 {
     static class Ui
     {
+        static Ui() { UiDependencies.Ensure(); }
         internal static bool IsContextMenuKey(System.Windows.Input.Key key, System.Windows.Input.ModifierKeys modifiers)
         {
             return (key == System.Windows.Input.Key.Apps && modifiers == System.Windows.Input.ModifierKeys.None)

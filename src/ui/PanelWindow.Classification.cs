@@ -11,6 +11,8 @@ namespace Clover
             if (result == null || catalog == null) return null;
             AppItem exact = FindAppByPath(result.Path);
             if (exact != null) return exact;
+            foreach (AppItem app in catalog.Apps)
+                if (app.AliasPaths.Exists(p => AppPaths.Normalize(p) == AppPaths.Normalize(result.Path))) return app;
             string target = ShortcutResolver.ResolveDedupKey(result.Path);
             foreach (AppItem app in catalog.Apps)
                 if (app != null && !string.IsNullOrEmpty(target)
@@ -52,6 +54,8 @@ namespace Clover
         void SetClassification(AppItem app, AppRole role, bool refresh = true)
         {
             if (app == null || settings == null) return;
+            lock (settings)
+            {
             foreach (List<string> list in new[] { settings.ActiveAppRoles, settings.AuxiliaryAppRoles,
                 settings.ComputerAppRoles, settings.LowValueMarked, settings.LowValueUnmarked })
                 list.RemoveAll(p => HiddenApps.Normalize(p) == HiddenApps.Normalize(app.Path));
@@ -66,6 +70,7 @@ namespace Clover
             if (appClassification == null) appClassification = new AppClassification(baseDir);
             appClassification.Set(app, role);
             settings.Save();
+            }
             appClassification.Apply(catalog.Apps, settings, hiddenApps);
             if (!refresh) return;
             RefreshNavCountsInPlace();

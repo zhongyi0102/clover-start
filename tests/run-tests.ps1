@@ -12,6 +12,7 @@
 # CI / 无桌面会话：追加 -CoreOnly，只跑不链接 WPF 界面的套件。
 param(
     [switch]$CoreOnly,
+    [string[]]$Suite,
     [switch]$Stress,
     [int]$StressCycles = 100
 )
@@ -60,18 +61,38 @@ foreach ($n in @('WindowsBase', 'PresentationCore', 'PresentationFramework',
 }
 
 $script:failed = 0
+. (Join-Path $root 'tools\ui-dependencies.ps1')
+$wpfRefs += $uiDependencyRefs
 $script:executed = 0
 $script:startedAt = Get-Date
 $script:results = @()
 $script:desktopSuites = @(
-    'ResponsiveLayoutTest', 'ProjectContractTest', 'CommonPinTest', 'FilesLibraryUiTest', 'DesktopWorkspaceTest', 'CrashGuardTest', 'OpenFolderTest', 'GlassBackdropTest', 'AppearanceTest', 'AutoAppearanceTest',
+    'ResponsiveLayoutTest', 'ProjectContractTest', 'CommonPinTest', 'FilesLibraryUiTest', 'DesktopWorkspaceTest', 'FileOperationReliabilityTest', 'WorkspaceSafetyTest', 'CrashGuardTest', 'OpenFolderTest', 'GlassBackdropTest', 'AppearanceTest', 'AutoAppearanceTest',
     'IconTest', 'FullscreenTest', 'TaskbarCreatedTest', 'TaskbarStabilityTest',
     'TaskbarAccessibilityTest', 'ActiveRowTest',
-    'MenuStructureTest', 'OrganizeShellTest', 'DeskRootDialogTest', 'DropHintTest',
+    'MenuStructureTest', 'OrganizeShellTest', 'DeskRootDialogTest', 'DropHintTest', 'StartupManagerUiTest', 'WindowInteractionTest',
     'WindowPosTest', 'BackgroundStoreTest', 'WallpaperEngineTest', 'DesktopInteractionTest', 'SuggestedHideUiTest'
 )
 
 function Invoke-Suite($name, $refs, $sources, $module = $null) {
+    if ($Suite -and $Suite -notcontains $name) { return }
+    if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -eq 'Catalog.cs' }).Count -gt 0) {
+        $sources = @($sources) + @((Join-Path $coreDir 'LaunchEntries.cs'), (Join-Path $coreDir 'PanelAppIdentity.cs')) | Select-Object -Unique
+    }
+    if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('Autostart.cs', 'WindowsStartupPlatform.cs', 'StartupManager.cs') }).Count -gt 0) {
+        $sources = @($sources) + @((Join-Path $coreDir 'StartupStateHub.cs'), (Join-Path $coreDir 'StartupManager.cs'), (Join-Path $coreDir 'WindowsStartupPlatform.cs'), (Join-Path $coreDir 'Autostart.cs'), (Join-Path $coreDir 'ManagedStartup.cs'), (Join-Path $coreDir 'StartupDuplicates.cs'), (Join-Path $coreDir 'JsonIO.cs')) | Select-Object -Unique
+        $refs = @($refs) + $webRef | Select-Object -Unique
+    }
+    if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('DeskRootChange.cs', 'VirtualDesks.cs', 'DesktopCleaner.cs') }).Count -gt 0) {
+        $sources = @($sources) + @((Join-Path $coreDir 'DeskMigrationJournal.cs'), (Join-Path $coreDir 'VirtualDesks.cs'), (Join-Path $coreDir 'VerifiedFileMove.cs')) | Select-Object -Unique
+    }
+    if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('VerifiedFileMove.cs', 'FileOps.cs', 'RecycleRestore.cs') }).Count -gt 0) {
+        $sources = @($sources) + @((Join-Path $coreDir 'FileOperationLifetime.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs')) | Select-Object -Unique
+        $refs = @($refs) + $webRef | Select-Object -Unique
+    }
+    if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -eq 'FileOps.cs' }).Count -gt 0) {
+        $sources = @($sources) + @((Join-Path $coreDir 'RecycleReceipt.cs'), (Join-Path $coreDir 'RecycleRestore.cs'), (Join-Path $coreDir 'ShellFileOperation.cs')) | Select-Object -Unique
+    }
     if (-not $module) { $sources = @($sources) + @((Join-Path $coreDir 'AppBrand.cs')) | Select-Object -Unique }
     if (-not $module -and @($sources | Where-Object {
         [System.IO.Path]::GetFileName($_) -in @('Catalog.cs', 'NativeScanner.cs', 'DropSpec.cs', 'DeskCollector.cs', 'DeskImporter.cs', 'DesktopCleaner.cs')
@@ -90,7 +111,7 @@ function Invoke-Suite($name, $refs, $sources, $module = $null) {
     $script:executed++
     $exe = Join-Path $outDir ($name + '.exe')
     $moduleArg = @()
-    if ($module) { $moduleArg += ('/addmodule:' + $module) }
+    if ($module) { $moduleArg += ('/addmodule:' + $module); $moduleArg += $uiDependencyResources }
     & $csc /nologo /target:exe /codepage:65001 ('/out:' + $exe) $refs $moduleArg $sources 2>&1 |
         Where-Object { $_ -notmatch 'warning CS' }
     if ($LASTEXITCODE -ne 0) {
@@ -190,6 +211,10 @@ $dedupDeps = @(
 # 去重：多来源合并、路径匹配、AUMID、同名不同程序、空值、确定性
 Invoke-Suite 'DedupTest' ($baseRefs + $webRef) `
     ($dedupDeps + @((Join-Path $testDir 'DedupTest.cs')))
+Invoke-Suite 'LaunchEntriesTest' ($baseRefs + $webRef) `
+    ($catalogDeps + @((Join-Path $coreDir 'SystemSearch.cs'), (Join-Path $coreDir 'SearchRanking.cs'), (Join-Path $testDir 'LaunchEntriesTest.cs')))
+Invoke-Suite 'PanelIdentityTest' ($baseRefs + $webRef) `
+    ($catalogDeps + @((Join-Path $coreDir 'AppClassification.cs'), (Join-Path $testDir 'PanelIdentityTest.cs')))
 
 Invoke-Suite 'CatalogTest' ($baseRefs + $webRef) `
     ($catalogDeps + @((Join-Path $testDir 'CatalogTest.cs')))
@@ -235,6 +260,14 @@ Invoke-Suite 'SettingsTest' ($baseRefs + $webRef) `
 Invoke-Suite 'AutostartTest' $baseRefs `
     @((Join-Path $coreDir 'Autostart.cs'), (Join-Path $testDir 'AutostartTest.cs'))
 
+Invoke-Suite 'StartupManagerTest' ($baseRefs + $webRef) `
+    @((Join-Path $coreDir 'StartupManager.cs'), (Join-Path $coreDir 'WindowsStartupPlatform.cs'), (Join-Path $coreDir 'StartupElevation.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'StartupManagerTest.cs'))
+
+Invoke-Suite 'ManagedStartupTest' ($baseRefs + $webRef) `
+    @((Join-Path $coreDir 'StartupManager.cs'), (Join-Path $testDir 'ManagedStartupTest.cs'))
+Invoke-Suite 'StartupDuplicatesTest' ($baseRefs + $webRef) `
+    @((Join-Path $coreDir 'StartupManager.cs'), (Join-Path $testDir 'StartupDuplicatesTest.cs'))
+
 
 
 # 「文件」标签：自定义文件夹清单（路径校验 / 去重 / 上限 / 重命名 / 容错）
@@ -265,6 +298,8 @@ Invoke-Suite 'VirtualDesksTest' $baseRefs `
 # 桌面存放目录切换：校验 / 盘点 / 全有或全无迁移 / 回滚 / 路径越界
 Invoke-Suite 'DeskRootChangeTest' $baseRefs `
     (@((Join-Path $coreDir 'DeskRootChange.cs'), (Join-Path $coreDir 'VirtualDesks.cs'), (Join-Path $coreDir 'VerifiedFileMove.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'DeskRootChangeTest.cs')))
+Invoke-Suite 'FileTransferSafetyTest' ($baseRefs + $webRef) `
+    (@((Join-Path $coreDir 'DeskRootChange.cs'), (Join-Path $coreDir 'VirtualDesks.cs'), (Join-Path $coreDir 'VerifiedFileMove.cs'), (Join-Path $coreDir 'RecycleRestore.cs'), (Join-Path $coreDir 'RecycleReceipt.cs'), (Join-Path $testDir 'FileTransferSafetyTest.cs')))
 # 删除虚拟桌面：放回桌面 / 保留 / 同名冲突 / 占用失败 / 空桌面
 Invoke-Suite 'DeskRemovalTest' $baseRefs `
     (@((Join-Path $coreDir 'DeskRemoval.cs'), (Join-Path $coreDir 'VerifiedFileMove.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'DeskRemovalTest.cs')))
@@ -357,7 +392,7 @@ if ($Stress) {
     Write-Host '===== ResourceStressTest =====' -ForegroundColor Magenta
     $stressExe = Join-Path $outDir 'ResourceStressTest.exe'
     & $csc /nologo /target:exe /codepage:65001 ('/out:' + $stressExe) $wpfRefs `
-        ('/addmodule:' + $uiModule) (Join-Path $testDir 'ResourceStressTest.cs') 2>&1 |
+        $uiDependencyResources ('/addmodule:' + $uiModule) (Join-Path $testDir 'ResourceStressTest.cs') 2>&1 |
         Where-Object { $_ -notmatch 'warning CS' }
     if ($LASTEXITCODE -ne 0) { throw '编译失败: ResourceStressTest' }
     $stressReport = Join-Path $outDir 'resource-stress.json'
@@ -378,6 +413,15 @@ Invoke-Suite 'SuggestedHideUiTest' $wpfRefs `
     @((Join-Path $testDir 'SuggestedHideUiTest.cs')) $uiModule
 Invoke-Suite 'FilesLibraryUiTest' $wpfRefs `
     @((Join-Path $testDir 'FilesLibraryUiTest.cs')) $uiModule
+Invoke-Suite 'FileOperationReliabilityTest' $wpfRefs `
+    @((Join-Path $testDir 'FileOperationReliabilityTest.cs')) $uiModule
+Invoke-Suite 'WorkspaceSafetyTest' $wpfRefs `
+    @((Join-Path $testDir 'WorkspaceSafetyTest.cs')) $uiModule
+
+Invoke-Suite 'StartupManagerUiTest' $wpfRefs `
+    @((Join-Path $testDir 'StartupManagerUiTest.cs')) $uiModule
+Invoke-Suite 'WindowInteractionTest' $wpfRefs `
+    @((Join-Path $testDir 'WindowInteractionTest.cs')) $uiModule
 
 # CrashGuardTest 要真正调用 CrashGuard（依赖 ErrorLog/Ui），所以走全量源码
 Invoke-Suite 'CrashGuardTest' $wpfRefs `
@@ -494,12 +538,13 @@ if ($CoreOnly) {
 }
 
 $acceptanceReport = Join-Path $outDir 'acceptance-report.json'
+if ($Suite -and $Suite -notcontains 'AcceptanceTest') { Complete-TestRun; exit $script:failed }
 Write-Host '===== AcceptanceTest =====' -ForegroundColor Cyan
 $accExe = Join-Path $outDir 'AcceptanceTest.exe'
 $acceptanceSw = [System.Diagnostics.Stopwatch]::StartNew()
 $acceptanceStatus = 'passed'
 & $csc /nologo /target:exe /codepage:65001 ('/out:' + $accExe) $wpfRefs `
-    ('/addmodule:' + $uiModule) (Join-Path $testDir 'AcceptanceTest.cs') 2>&1 |
+    $uiDependencyResources ('/addmodule:' + $uiModule) (Join-Path $testDir 'AcceptanceTest.cs') 2>&1 |
     Where-Object { $_ -notmatch 'warning CS' }
 if ($LASTEXITCODE -ne 0) {
     Write-Host '编译失败: AcceptanceTest' -ForegroundColor Red

@@ -144,14 +144,12 @@ namespace Clover
                 Check(Tile(panel, storeLow.Path) == null && Tile(panel, storeB.Path) != null, "折叠低价值不影响用户商店区");
                 panel.TestSetCollapseLowValue(false);
 
-                Dictionary<string, string> shortcutCache = (Dictionary<string, string>)typeof(ShortcutResolver)
-                    .GetField("cache", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic).GetValue(null);
                 string sharedLink = Path.Combine(root, "shared-host.lnk");
-                shortcutCache[sharedLink] = apps[0].Path;
+                MakeShortcut(sharedLink, apps[0].Path);
                 Check(panel.TestSearchRole(new SearchResult { Name = "Jupyter 新入口", Path = sharedLink }) == 0,
                     "唯一电脑宿主不能覆盖不同功能入口的默认用户类");
                 string hiddenHostLink = Path.Combine(root, "hidden-host.lnk");
-                shortcutCache[hiddenHostLink] = apps[5].Path;
+                MakeShortcut(hiddenHostLink, apps[5].Path);
                 Check(panel.TestSearchAllowed(new SearchResult { Name = "共享宿主桌宠", Path = hiddenHostLink }),
                     "隐藏一个入口不连带屏蔽共享宿主的其他应用");
                 SearchResult extra = new SearchResult { Name = "搜索新应用", Path = Path.Combine(root, "extra.exe") };
@@ -236,6 +234,23 @@ namespace Clover
             catch (Exception ex) { Check(false, "异常：" + ex); }
             finally { if (panel != null) panel.Close(); application.Shutdown(); try { Directory.Delete(root, true); } catch { } }
             Console.WriteLine("通过 " + passed + " / 失败 " + failed); return failed == 0 ? 0 : 1;
+        }
+        static void MakeShortcut(string path, string target)
+        {
+            object shell = null, shortcut = null;
+            try
+            {
+                Type type = Type.GetTypeFromProgID("WScript.Shell");
+                shell = Activator.CreateInstance(type);
+                shortcut = type.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { path });
+                shortcut.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { target });
+                shortcut.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            finally
+            {
+                if (shortcut != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(shortcut);
+                if (shell != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(shell);
+            }
         }
     }
 }

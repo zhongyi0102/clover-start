@@ -41,6 +41,8 @@ namespace Clover
             TestRenameCaseOnly();
             TestRenameSourceRoot();
             TestDeleteToRecycleBin();
+            TestDeleteReceipts();
+            TestPreciseRestore();
             TestDeleteRemovableRejected();
             TestDeleteProtected();
             TestProtectedPrecision();
@@ -61,6 +63,73 @@ namespace Clover
             Console.WriteLine();
             Console.WriteLine("通过 " + passed + " / 失败 " + failed);
             Environment.Exit(failed == 0 ? 0 : 1);
+        }
+
+        static void TestPreciseRestore()
+        {
+            DateTime now = DateTime.UtcNow;
+            RecycleReceipt recent = new RecycleReceipt { OriginalPath = @"C:\work\report.docx", MetadataPath = "$Irecent", DeletedUtcTicks = now.Ticks };
+            RecycleReceipt old = new RecycleReceipt { OriginalPath = recent.OriginalPath, MetadataPath = "$Iold", DeletedUtcTicks = now.AddDays(-1).Ticks };
+            RecycleReceipt other = new RecycleReceipt { OriginalPath = @"D:\other\report.docx", MetadataPath = "$Iother", DeletedUtcTicks = now.Ticks };
+            Check(ReferenceEquals(RecycleReceipt.Match(recent.OriginalPath, now.AddSeconds(-1), now.AddSeconds(1),
+                new[] { old, other, recent }), recent), "撤销按完整路径和本次删除时间，不匹配历史或其他来源同名项");
+            Check(RecycleReceipt.Match(recent.OriginalPath, now.AddSeconds(-1), now.AddSeconds(1),
+                new[] { recent, recent }) == null, "同次同路径多份回收记录不猜测最新项");
+            Check(RecycleReceipt.FromRecord(new Dictionary<string, object> { { "lnkPath", recent.OriginalPath } }) == null,
+                "旧删除记录缺少回收身份时安全拒绝自动恢复");
+            Dictionary<string, object> record = new Dictionary<string, object> { { "lnkPath", recent.OriginalPath } };
+            recent.Store(record);
+            RecycleReceipt stored = RecycleReceipt.FromRecord(record);
+            Check(stored != null && stored.MetadataPath == recent.MetadataPath && stored.DeletedUtcTicks == recent.DeletedUtcTicks,
+                "桌面处理记录往返保留精确回收身份");
+            int requests = 0;
+            RecycleRestore.Result result = RecycleRestore.Execute(new List<RecycleReceipt> { recent },
+                p => true, r => true, r => { requests++; return true; }, r => true, delegate { }, 1);
+            Check(result.Failed == 1 && requests == 0 && result.Restored == 0, "原位置有新文件时不发出还原请求、不覆盖");
+            result = RecycleRestore.Execute(new List<RecycleReceipt> { recent }, p => false, r => true,
+                r => false, r => true, delegate { }, 1);
+            Check(result.Failed == 1 && result.Restored == 0, "还原动词调用失败不计成功");
+            result = RecycleRestore.Execute(new List<RecycleReceipt> { recent }, p => false, r => true,
+                r => true, r => false, delegate { }, 1);
+            Check(result.Unconfirmed == 1 && result.Restored == 0, "仅请求成功不等于实际还原");
+            result = RecycleRestore.Execute(new List<RecycleReceipt> { recent, old, other, null }, p => false, r => true,
+                r => r != old, r => r == recent, delegate { }, 1);
+            Check(result.Restored == 1 && result.Failed == 2 && result.Unconfirmed == 1, "部分还原分别汇总成功、失败与未确认");
+            Check(result.Message.Contains("已还原 1 项") && result.Message.Contains("未确认 1 项"), "部分还原反馈不误报整批成功");
+            requests = 0;
+            result = RecycleRestore.Execute(new List<RecycleReceipt> { recent, old }, p => false, r => true,
+                r => { requests++; return true; }, r => false, delegate { }, 1, () => true);
+            Check(result.Unconfirmed == 2 && requests == 0, "撤销会话超时后不再发起剩余批量请求");
+            string root = Path.Combine(Path.GetTempPath(), "CloverReceipt-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                foreach (long version in new long[] { 1, 2 })
+                {
+                    string metadata = Path.Combine(root, "$Itest" + version), payload = Path.Combine(root, "$Rtest" + version);
+                    using (BinaryWriter writer = new BinaryWriter(File.Create(metadata), Encoding.Unicode))
+                    {
+                        writer.Write(version); writer.Write(3L); writer.Write(now.ToFileTimeUtc());
+                        string path = recent.OriginalPath + "\0";
+                        if (version == 2) writer.Write(path.Length);
+                        writer.Write(Encoding.Unicode.GetBytes(path));
+                    }
+                    File.WriteAllText(payload, "abc");
+                    RecycleReceipt receipt = RecycleReceipt.Read(metadata);
+                    Check(receipt != null && receipt.IsCurrent() && receipt.Size == 3 && receipt.OriginalPath == recent.OriginalPath,
+                        "正确解析Windows回收元数据版本 " + version);
+                    Check(RecycleReceipt.FromPayload(recent.OriginalPath, payload) != null,
+                        "可由 IFileOperation 返回的回收站载荷建立精确凭据版本 " + version);
+                    Check(RecycleReceipt.FromPayload(@"C:\work\other.docx", payload) == null,
+                        "回收站载荷与原路径不一致时拒绝建立凭据版本 " + version);
+                    receipt.DeletedUtcTicks--;
+                    Check(!receipt.IsCurrent(), "回收身份被更改后拒绝恢复版本 " + version);
+                }
+                string broken = Path.Combine(root, "$Ibroken");
+                File.WriteAllText(broken, "invalid");
+                Check(RecycleReceipt.Read(broken) == null, "损坏回收元数据不授予恢复身份");
+            }
+            finally { Directory.Delete(root, true); }
         }
 
         // ---------- 1. 名称校验 ----------
@@ -255,6 +324,78 @@ namespace Clover
                 == FileOps.OpStatus.Invalid, "null 拒绝");
 
             Console.WriteLine();
+        }
+
+        static void TestDeleteReceipts()
+        {
+            List<string> paths = new List<string> { @"C:\work\a.txt", @"C:\work\b.txt", @"C:\work\c.txt", @"C:\work\d.txt" };
+            FileOps.OpResult result = FileOps.ReconcileDelete(paths, new List<FileOps.ItemResult>
+            {
+                new FileOps.ItemResult { Path = paths[0], Outcome = FileOps.ItemOutcome.Succeeded },
+                new FileOps.ItemResult { Path = paths[1], Outcome = FileOps.ItemOutcome.Failed },
+                new FileOps.ItemResult { Path = paths[2], Outcome = FileOps.ItemOutcome.Canceled }
+            });
+            Check(!result.Ok && result.Status == FileOps.OpStatus.Partial && result.Count == 1, "部分完成不显示为全成功或全失败");
+            Check(result.Items.Count == 4 && result.Items[3].Outcome == FileOps.ItemOutcome.Unconfirmed, "缺少结果的项目不能认定成功");
+            Check(result.Message.Contains("失败 1") && result.Message.Contains("取消 1") && result.Message.Contains("未确认 1"), "反馈区分失败、取消、未确认");
+            result = FileOps.ReconcileDelete(new List<string> { paths[0] }, new List<FileOps.ItemResult>
+            {
+                new FileOps.ItemResult { Path = paths[0], Outcome = FileOps.ItemOutcome.Succeeded },
+                new FileOps.ItemResult { Path = paths[0], Outcome = FileOps.ItemOutcome.Failed }
+            });
+            Check(result.Count == 0 && result.Status == FileOps.OpStatus.Unconfirmed, "矛盾逐项回执不能生成成功或撤销");
+            ReceiptFs fs = new ReceiptFs();
+            foreach (string path in paths) fs.AddFile(path);
+            Swap(fs);
+            result = FileOps.Delete(paths, @"C:\work", IntPtr.Zero);
+            Check(result.Status == FileOps.OpStatus.Partial && result.Count == 1 && fs.RecycleCalls == 0,
+                "生产删除入口使用逐项回执，不重复走旧批量接口");
+            Check(result.Items[0].Outcome == FileOps.ItemOutcome.Succeeded
+                && result.Items[1].Outcome == FileOps.ItemOutcome.Failed
+                && result.Items[2].Outcome == FileOps.ItemOutcome.Canceled
+                && result.Items[3].Outcome == FileOps.ItemOutcome.Unconfirmed,
+                "生产删除入口保留成功、失败、取消和未确认四种结果");
+
+            ElevatedReceiptFs elevatedFs = new ElevatedReceiptFs();
+            elevatedFs.AddFile(paths[0]);
+            Swap(elevatedFs);
+            result = FileOps.DeleteElevated(new List<string> { paths[0] }, @"C:\work", IntPtr.Zero);
+            Check(result.Ok && result.Count == 1 && elevatedFs.ElevatedCalls == 1,
+                "提权删除走独立的 Shell 回收接口");
+            Check(elevatedFs.RecycleCalls == 0 && elevatedFs.HardDeleteCalls == 0,
+                "提权回收不走普通回收兼容层或永久删除");
+            FileOps.ItemResult denied = new FileOps.ItemResult { Outcome = FileOps.ItemOutcome.Failed,
+                ErrorCode = unchecked((int)0x80070005) };
+            Check(FileOps.IsAccessDenied(denied), "Access Denied HRESULT 可结构化识别");
+            denied.ErrorCode = unchecked((int)0x80070002);
+            Check(!FileOps.IsAccessDenied(denied), "非权限 HRESULT 不触发提权");
+        }
+
+        class ReceiptFs : FakeFs, FileOps.IRecycleResults
+        {
+            public List<FileOps.ItemResult> RecycleWithResults(List<string> paths, IntPtr hwnd)
+            {
+                return new List<FileOps.ItemResult>
+                {
+                    new FileOps.ItemResult { Path = paths[0], Outcome = FileOps.ItemOutcome.Succeeded },
+                    new FileOps.ItemResult { Path = paths[1], Outcome = FileOps.ItemOutcome.Failed },
+                    new FileOps.ItemResult { Path = paths[2], Outcome = FileOps.ItemOutcome.Canceled }
+                };
+            }
+        }
+
+        class ElevatedReceiptFs : FakeFs, FileOps.IElevatedRecycleResults
+        {
+            public int ElevatedCalls;
+            public List<FileOps.ItemResult> RecycleElevatedWithResults(List<string> paths, IntPtr hwnd)
+            {
+                ElevatedCalls++;
+                return paths.ConvertAll(path => new FileOps.ItemResult
+                {
+                    Path = path,
+                    Outcome = FileOps.ItemOutcome.Succeeded
+                });
+            }
         }
 
         // ---------- 7. 可移动盘拒绝删除 ----------
@@ -684,29 +825,6 @@ namespace Clover
             Check(!Elevation.IsUserCancelled(new Exception("x")),
                 "普通异常 → 不是用户取消");
 
-            // ---- QuoteCmdArg 转义 ----
-            Check(Elevation.QuoteCmdArg(@"C:\a.txt") == "\"C:\\a.txt\"",
-                "★普通路径加引号", Elevation.QuoteCmdArg(@"C:\a.txt"));
-
-            string withSpace = Elevation.QuoteCmdArg(@"C:\a b\x.txt");
-            Check(withSpace == "\"C:\\a b\\x.txt\"",
-                "★含空格路径加引号", withSpace);
-
-            // 末尾反斜杠必须加倍，否则 "C:\dir\" 的 \" 会被当转义引号
-            string trailing = Elevation.QuoteCmdArg(@"C:\dir\");
-            Check(trailing.EndsWith("\\\\\""), "★末尾反斜杠加倍", trailing);
-            Check(trailing == "\"C:\\dir\\\\\"", "★末尾反斜杠结果精确", trailing);
-
-            string quoteInside = Elevation.QuoteCmdArg("C:\\a\"b\\x.txt");
-            Check(quoteInside.Contains("\\\""), "★内部引号转义", quoteInside);
-
-            string chinese = Elevation.QuoteCmdArg(@"D:\中文 目录\x.txt");
-            Check(chinese == "\"D:\\中文 目录\\x.txt\"",
-                "★中文 + 空格路径", chinese);
-
-            Check(Elevation.QuoteCmdArg(null) == "\"\"", "null → 空引号");
-            Check(Elevation.QuoteCmdArg("") == "\"\"", "空串 → 空引号");
-
             // ---- RunAs 对不存在的路径返回 false（不抛）----
             bool threw = false;
             bool r1 = false;
@@ -714,15 +832,6 @@ namespace Clover
             catch { threw = true; }
             Check(!threw, "★RunAs 不存在路径不抛异常");
             Check(!r1, "★RunAs 不存在路径返回 false");
-
-            // ---- DeleteAsAdmin 对不存在的路径返回 false（不抛）----
-            threw = false;
-            bool r2 = false;
-            string err = null;
-            try { r2 = Elevation.DeleteAsAdmin(@"Z:\no-such-file-xyz.txt", out err); }
-            catch { threw = true; }
-            Check(!threw, "★DeleteAsAdmin 不存在路径不抛异常");
-            Check(!r2, "★DeleteAsAdmin 不存在路径返回 false");
 
             Console.WriteLine();
         }
@@ -911,12 +1020,15 @@ namespace Clover
             Console.WriteLine();
         }
 
-        // ---------- 19. SHFILEOPSTRUCT 结构体布局 ----------
+        // ---------- 19. Shell 文件操作互操作布局 ----------
         static void TestStructLayout()
         {
-            Console.WriteLine("--- 19. SHFILEOPSTRUCT 结构体布局 ---");
+            Console.WriteLine("--- 19. Shell 文件操作互操作布局 ---");
 
-            // 通过反射拿到私有嵌套类型（生产代码里它是 private）
+            Type modern = typeof(FileOps).Assembly.GetType("Clover.ShellFileOperation");
+            Check(modern != null, "★IFileOperation 包装层已接入");
+
+            // 旧结构只保留为 IFileOperation 不可创建时的兼容降级。
             Type t = typeof(FileOps.RealFileSystem).GetNestedType("SHFILEOPSTRUCT",
                 System.Reflection.BindingFlags.NonPublic);
             Check(t != null, "★SHFILEOPSTRUCT 类型存在");
@@ -1041,9 +1153,17 @@ namespace Clover
                 long itemsBefore, sizeBefore;
                 bool canQuery = QueryRecycleBin(vr, out itemsBefore, out sizeBefore);
 
-                ok = real.DeleteToRecycleBin(new List<string> { victim }, IntPtr.Zero, out err);
-                Check(ok, "★真实 DeleteToRecycleBin 成功", err ?? "");
+                FileOps.IRecycleResults recycle = real as FileOps.IRecycleResults;
+                List<FileOps.ItemResult> recycleResults = recycle == null ? null
+                    : recycle.RecycleWithResults(new List<string> { victim }, IntPtr.Zero);
+                FileOps.ItemResult recycled = recycleResults != null && recycleResults.Count == 1
+                    ? recycleResults[0] : null;
+                ok = recycled != null && recycled.Outcome == FileOps.ItemOutcome.Succeeded;
+                err = recycled == null ? "没有逐项结果" : recycled.Message;
+                Check(ok, "★真实 IFileOperation 回收成功", err ?? "");
                 Check(!File.Exists(victim), "★文件已从原位置消失");
+                Check(recycled != null && recycled.Receipt != null && recycled.Receipt.IsCurrent(),
+                    "★IFileOperation 返回可验证的逐项回收凭据");
 
                 if (canQuery)
                 {

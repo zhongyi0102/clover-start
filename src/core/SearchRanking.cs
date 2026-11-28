@@ -46,7 +46,8 @@ namespace Clover
                 // 后者会把 Notepad++ 折成 notepad，误伤两个不同应用。
                 string name = (r.Name ?? "").Trim();
                 // 同名的界面与服务属于不同入口，不跨三类合并。
-                if (name.Length > 0 && !names.Add(r.RoleRank + "|" + name)) continue;
+                bool knownEntry = r.Source == "已安装" || r.Path.StartsWith("clover-entry:", StringComparison.Ordinal);
+                if (name.Length > 0 && !names.Add(r.RoleRank + "|" + name) && !knownEntry) continue;
                 target.Add(r);
             }
         }

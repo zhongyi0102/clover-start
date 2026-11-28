@@ -66,6 +66,9 @@ namespace Clover
                 Check(restored.CollapseAuxiliaryApps && restored.ActiveAppRoles.Count == 1
                     && restored.AuxiliaryAppRoles.Count == 1, "应用角色和折叠状态独立持久化");
                 AppWatcher appWatcher = new AppWatcher(data, null, restored);
+                Check(AppWatcher.IsApplicationEntry("install.LNK") && AppWatcher.IsApplicationEntry("install.url")
+                    && AppWatcher.IsApplicationEntry("install.appref-ms") && !AppWatcher.IsApplicationEntry("install.txt"),
+                    "开始菜单监听覆盖全部支持的快捷入口而非只有lnk");
                 Check(!appWatcher.PreserveDesktopApplication(appLink), "不在面板的应用快捷方式保留原处");
                 Catalog.RegisterManual(data, new AppItem { Name = "tool", Path = appLink, Category = "其他" });
                 Check(appWatcher.PreserveDesktopApplication(appLink), "完整应用快捷方式交接可从目录回读");
@@ -88,11 +91,19 @@ namespace Clover
                 string dir = desks.FolderOf("桌面文件");
                 File.WriteAllText(Path.Combine(dir, "first.txt"), "one");
                 File.WriteAllText(Path.Combine(dir, "second.txt"), "two");
+                Directory.CreateDirectory(Path.Combine(dir, "folder"));
                 Canvas canvas = new Canvas { Width = 640, Height = 400 };
                 view = new DesktopView(null, canvas, new Canvas(), desks, "桌面文件");
                 view.Load("桌面文件");
                 Border first = view.TestTile("first.txt"), second = view.TestTile("second.txt");
                 Check(first != null && second != null, "两个桌面项目可见");
+                Border folder = view.TestTile("folder");
+                Grid folderIcon = folder == null ? null : ((StackPanel)folder.Child).Children[0] as Grid;
+                Check(folderIcon != null && folderIcon.Children.Count == 2
+                    && Convert.ToString(((FrameworkElement)folderIcon.Children[0]).Tag) == "file-icon:folder",
+                    "收纳文件夹立即有矢量兜底和异步图标槽，不显示空白");
+                Directory.Delete(Path.Combine(dir, "folder"));
+                view.Load("桌面文件");
                 Check(Canvas.GetTop(first) != Canvas.GetTop(second)
                     || Canvas.GetLeft(first) != Canvas.GetLeft(second), "新项目不重叠且空位准确");
                 view.SelectAllVisible();
@@ -148,11 +159,35 @@ namespace Clover
                 view.HandleKey(Key.Right, ModifierKeys.Shift);
                 Check(view.SelectedPaths().Count == 3 && view.SelectedPaths().Contains(Path.Combine(dir, "new.txt")),
                     "桌面连续Shift方向多选从当前位置继续移动");
+                view.HandleKey(Key.Left, ModifierKeys.Shift);
+                Check(view.SelectedPaths().Count == 2 && !view.SelectedPaths().Contains(Path.Combine(dir, "new.txt")),
+                    "桌面Shift反向导航收缩范围，不只累计选中");
+                view.HandleKey(Key.Right, ModifierKeys.Shift);
                 view.HandleKey(Key.Left, ModifierKeys.None);
                 Check(view.SelectedPaths().Count == 1 && view.SelectedPaths()[0] == Path.Combine(dir, "second.txt"),
                     "桌面取消Shift后方向单选从最后移动位置开始");
                 window = new Window { Content = canvas, Width = 660, Height = 440 };
                 window.Show(); window.Activate(); canvas.Focus();
+                view.SelectAllVisible();
+                object secondItem = second.Tag;
+                typeof(DesktopView).GetField("dragging", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, true);
+                typeof(DesktopView).GetField("dragAnchor", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, secondItem);
+                typeof(DesktopView).GetField("deferredSelectOnly", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, true);
+                Check(view.SelectedPaths().Count > 1, "按下已选项目不提前缩小拖动集合");
+                canvas.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) { RoutedEvent = UIElement.MouseLeftButtonUpEvent });
+                Check(view.SelectedPaths().Count == 1 && view.SelectedPaths()[0].EndsWith("second.txt"), "没有拖动的松手才改单选");
+                view.SelectAllVisible();
+                int groupCount = view.SelectedPaths().Count;
+                typeof(DesktopView).GetField("dragging", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, true);
+                typeof(DesktopView).GetField("dragAnchor", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, secondItem);
+                typeof(DesktopView).GetField("deferredSelectOnly", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, true);
+                view.HandleKey(Key.Escape, ModifierKeys.None);
+                canvas.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left) { RoutedEvent = UIElement.MouseLeftButtonUpEvent });
+                Check(view.SelectedPaths().Count == groupCount, "取消桌面拖动后的松手保留整组选中");
+                typeof(DesktopView).GetField("dragging", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(view, true);
+                canvas.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, 0) { RoutedEvent = UIElement.LostMouseCaptureEvent });
+                Check(!view.IsInteracting && view.SelectedPaths().Count == groupCount, "丢失捕获清理拖动状态但不清选择");
+                view.ClearSelectionFromBackground(); view.HandleKey(Key.Right, ModifierKeys.None); view.HandleKey(Key.Right, ModifierKeys.None);
                 view.HandleKey(Key.Apps, ModifierKeys.None);
                 ContextMenu staleMenu = (ContextMenu)typeof(DesktopView).GetField("activeItemMenu",
                     BindingFlags.Instance | BindingFlags.NonPublic).GetValue(view);

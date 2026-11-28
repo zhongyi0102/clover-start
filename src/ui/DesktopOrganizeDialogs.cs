@@ -21,8 +21,6 @@ namespace Clover
         readonly StackPanel list;
         readonly TextBlock empty;
 
-        bool changed;
-
         public DesktopOrganizeRulesDialog(Window owner, string baseDir,
             Dictionary<string, string> desks)
         {
@@ -30,7 +28,7 @@ namespace Clover
             this.desks = desks ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             store = DesktopOrganizeRules.Load(this.baseDir);
 
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Workspace);
             dlg.Title = AppBrand.Text("四叶草 · 整理规则");
             dlg.Width = 760;
             dlg.Height = 590;
@@ -95,25 +93,19 @@ namespace Clover
             shell.Children.Add(footer);
 
             DialogChrome.UseCloseOnlyTitleBar(dlg, shell);
-            dlg.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
-            {
-                if (e.Key == Key.Escape) { dlg.Close(); e.Handled = true; }
-            };
+            AppWindows.Escape(dlg, null);
             Refresh();
         }
 
-        public bool ShowDialog()
+        public void Show()
         {
             try
             {
-                DialogChrome.Attach(dlg);
-                dlg.ShowDialog();
-                return changed;
+                AppWindows.ShowWorkspace("organize-rules", dlg);
             }
             catch (Exception ex)
             {
                 Ui.LogError(ex, "显示智能整理规则");
-                return false;
             }
         }
 
@@ -203,7 +195,7 @@ namespace Clover
             return "动作：" + action + "到" + kind + "「" + (rule.Target ?? "") + "」";
         }
 
-        void AddRule()
+        async void AddRule()
         {
             if (store.Items.Count >= DesktopOrganizeRules.MaxRules)
             {
@@ -216,15 +208,15 @@ namespace Clover
             rule.TargetKind = DesktopRuleTargetKind.Desk;
             foreach (KeyValuePair<string, string> kv in desks) { rule.Target = kv.Key; break; }
 
-            DesktopOrganizeRule edited = DesktopOrganizeRuleEditorDialog.Edit(dlg, rule, desks, true);
+            DesktopOrganizeRule edited = await DesktopOrganizeRuleEditorDialog.Edit(dlg, rule, desks, true);
             if (edited == null) return;
             store.Items.Add(edited);
             SaveAndRefresh(true);
         }
 
-        void EditRule(DesktopOrganizeRule rule, int index)
+        async void EditRule(DesktopOrganizeRule rule, int index)
         {
-            DesktopOrganizeRule edited = DesktopOrganizeRuleEditorDialog.Edit(dlg, rule, desks, false);
+            DesktopOrganizeRule edited = await DesktopOrganizeRuleEditorDialog.Edit(dlg, rule, desks, false);
             if (edited == null) return;
             store.Items[index] = edited;
             SaveAndRefresh(true);
@@ -259,7 +251,6 @@ namespace Clover
                     AppBrand.Text("四叶草 · 整理规则"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
-            changed = true;
             if (rebuild) Refresh();
         }
 
@@ -330,26 +321,18 @@ namespace Clover
             public override string ToString() { return Name; }
         }
 
-        public static DesktopOrganizeRule Edit(Window owner, DesktopOrganizeRule source,
+        public static System.Threading.Tasks.Task<DesktopOrganizeRule> Edit(Window owner, DesktopOrganizeRule source,
             Dictionary<string, string> desks, bool isNew)
         {
             DesktopOrganizeRule result = null;
+            System.Threading.Tasks.TaskCompletionSource<DesktopOrganizeRule> completion = new System.Threading.Tasks.TaskCompletionSource<DesktopOrganizeRule>();
+            Action restore = null;
+            Action finish = null;
             DesktopOrganizeRule working = DesktopOrganizeRules.Sanitize(source);
             Dictionary<string, string> deskMap = desks
                 ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            Window dlg = new Window();
-            dlg.Title = AppBrand.Text("四叶草 · ") + (isNew ? "新建整理规则" : "编辑整理规则");
-            dlg.Width = 600;
-            dlg.Height = 650;
-            dlg.MinWidth = 520;
-            dlg.MinHeight = 520;
-            dlg.Owner = owner;
-            dlg.WindowStartupLocation = owner != null
-                ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen;
-            dlg.ResizeMode = ResizeMode.CanResize;
-            dlg.ShowInTaskbar = false;
-            dlg.Background = Ui.Bg;
+            Window dlg = owner;
 
             ScrollViewer scroll = new ScrollViewer();
             scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
@@ -395,6 +378,7 @@ namespace Clover
             AddField(root, "修改日期（yyyy-MM-dd）", dateRow, "左边起点、右边终点；两端都包含。");
 
             ComboBox action = Combo();
+            action.Style = new Style(typeof(ComboBox));
             action.Items.Add("移动");
             action.Items.Add("复制");
             action.Items.Add("忽略");
@@ -403,12 +387,14 @@ namespace Clover
             AddField(root, "动作", action, "忽略规则用于明确保留项目，不做任何文件写入。");
 
             ComboBox targetKind = Combo();
+            targetKind.Style = new Style(typeof(ComboBox));
             targetKind.Items.Add("桌面收纳标签");
             targetKind.Items.Add("本地文件夹");
             targetKind.SelectedIndex = working.TargetKind == DesktopRuleTargetKind.Folder ? 1 : 0;
             AddField(root, "目标类型", targetKind, "桌面标签会跟随存放根目录；本地文件夹使用绝对路径。");
 
             ComboBox deskTarget = Combo();
+            deskTarget.Style = new Style(typeof(ComboBox));
             foreach (KeyValuePair<string, string> kv in deskMap)
             {
                 TargetChoice choice = new TargetChoice { Name = kv.Key, Path = kv.Value };
@@ -457,7 +443,7 @@ namespace Clover
             footer.Margin = new Thickness(0, Ui.S.Lg, 0, 0);
 
             Border cancel = DesktopOrganizeRulesDialog.InteractiveBorder("取消", false,
-                delegate { dlg.Close(); }, 32, 14);
+                delegate { if (finish != null) finish(); }, 32, 14);
             Border save = DesktopOrganizeRulesDialog.InteractiveBorder("保存规则", true, null, 32, 14);
             AutomationProperties.SetName(cancel, "取消编辑规则");
             AutomationProperties.SetName(save, "保存整理规则");
@@ -511,25 +497,39 @@ namespace Clover
                 candidate = DesktopOrganizeRules.Sanitize(candidate);
                 if (string.IsNullOrEmpty(candidate.Id)) candidate.Id = Guid.NewGuid().ToString("N");
                 result = candidate;
-                dlg.Close();
+                if (finish != null) finish();
             };
             AttachAction(save, doSave);
 
             scroll.Content = root;
-            DialogChrome.UseCloseOnlyTitleBar(dlg, scroll);
-            dlg.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
+            string initial = name.Text + "\u001f" + pattern.Text + "\u001f" + extensions.Text + "\u001f" + minMb.Text + "\u001f" + maxMb.Text
+                + "\u001f" + after.Text + "\u001f" + before.Text + "\u001f" + folder.Text + "\u001f" + action.SelectedIndex + "\u001f" + targetKind.SelectedIndex + "\u001f" + deskTarget.SelectedIndex + "\u001f" + enabled.IsChecked;
+            Func<bool> canLeave = delegate
             {
-                if (e.Key == Key.Escape) { dlg.Close(); e.Handled = true; }
+                string current = name.Text + "\u001f" + pattern.Text + "\u001f" + extensions.Text + "\u001f" + minMb.Text + "\u001f" + maxMb.Text
+                    + "\u001f" + after.Text + "\u001f" + before.Text + "\u001f" + folder.Text + "\u001f" + action.SelectedIndex + "\u001f" + targetKind.SelectedIndex + "\u001f" + deskTarget.SelectedIndex + "\u001f" + enabled.IsChecked;
+                return result != null || current == initial || TextPromptDialog.Confirm(dlg, "放弃未保存规则", "返回会放弃本次输入；已保存的整理规则和文件不变。", "放弃输入", true);
             };
-            dlg.Loaded += delegate { name.Focus(); name.SelectAll(); };
-
+            System.ComponentModel.CancelEventHandler closing = delegate(object sender, System.ComponentModel.CancelEventArgs e) { e.Cancel = true; if (finish != null) finish(); };
+            bool finished = false;
+            finish = delegate
+            {
+                if (finished) return;
+                if (!canLeave()) return;
+                finished = true;
+                dlg.Closing -= closing;
+                if (restore != null) restore();
+                completion.TrySetResult(result);
+            };
+            scroll.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.Key == Key.Escape) { e.Handled = true; finish(); } };
+            scroll.Loaded += delegate { name.Focus(); name.SelectAll(); };
             try
             {
-                DialogChrome.Attach(dlg);
-                dlg.ShowDialog();
+                restore = AppWindows.ShowPage(dlg, scroll);
+                dlg.Closing += closing;
             }
-            catch (Exception ex) { Ui.LogError(ex, "编辑智能整理规则"); }
-            return result;
+            catch (Exception ex) { Ui.LogError(ex, "编辑智能整理规则"); completion.TrySetResult(null); }
+            return completion.Task;
         }
 
         static void AddField(Panel root, string label, UIElement control, string hint)
@@ -658,7 +658,7 @@ namespace Clover
             int scanSkipped)
         {
             this.plan = plan ?? new DesktopOrganizePlan();
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Confirmation);
             dlg.Title = AppBrand.Text("四叶草 · 智能整理预览");
             dlg.Width = 980;
             dlg.Height = 620;

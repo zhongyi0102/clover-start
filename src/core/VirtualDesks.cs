@@ -68,9 +68,24 @@ namespace Clover
         public string Root = "";
 
         string configPath;
+        string baseDirectory;
+        internal bool WriteSuspended;
+        public bool IsReadOnly { get { return WriteSuspended || (!string.IsNullOrEmpty(baseDirectory) && DeskMigrationJournal.IsPending(baseDirectory)); } }
+        public VirtualDesks Snapshot()
+        {
+            VirtualDesks copy = new VirtualDesks(baseDirectory) { Root = Root };
+            foreach (KeyValuePair<string, Desk> pair in Desks)
+            {
+                Desk desk = new Desk { Name = pair.Value.Name };
+                foreach (KeyValuePair<string, Pos> item in pair.Value.Items) desk.Items[item.Key] = new Pos { X = item.Value.X, Y = item.Value.Y };
+                copy.Desks[pair.Key] = desk;
+            }
+            return copy;
+        }
 
         public VirtualDesks(string baseDir)
         {
+            baseDirectory = baseDir;
             try
             {
                 if (!string.IsNullOrEmpty(baseDir))
@@ -246,10 +261,20 @@ namespace Clover
         // ========== 写 ==========
 
         public void Save()
+        { SaveChecked(); }
+
+        public bool SaveChecked(bool strict = false)
+        { return SaveCore(strict, false); }
+
+        internal bool SaveMigrationCommit()
+        { return DeskMigrationJournal.CanCommit(baseDirectory, Root) && SaveCore(true, true); }
+
+        bool SaveCore(bool strict, bool migrationCommit)
         {
             try
             {
-                if (string.IsNullOrEmpty(configPath)) return;
+                if (IsReadOnly && !migrationCommit) return false;
+                if (string.IsNullOrEmpty(configPath)) return false;
 
                 Dictionary<string, object> root = new Dictionary<string, object>();
                 root["root"] = Root ?? "";
@@ -279,11 +304,12 @@ namespace Clover
 
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 ser.MaxJsonLength = int.MaxValue;
-                JsonIO.WriteAtomic(configPath, ser.Serialize(root));
+                return (strict ? JsonIO.WriteAtomicStrict(configPath, ser.Serialize(root)) : JsonIO.WriteAtomic(configPath, ser.Serialize(root))).Success;
             }
             catch (Exception ex)
             {
                 try { Log.Warn("保存 virtual-desks.json 失败: " + ex.Message); } catch { }
+                return false;
             }
         }
 
@@ -300,6 +326,12 @@ namespace Clover
             {
                 if (!IsSafeName(name)) return null;
                 if (string.IsNullOrEmpty(Root)) return null;
+
+                if (IsReadOnly)
+                {
+                    Desk existing;
+                    return Desks.TryGetValue(name, out existing) ? existing : null;
+                }
 
                 Desk desk;
                 if (!Desks.TryGetValue(name, out desk) || desk == null)
@@ -329,6 +361,7 @@ namespace Clover
         /// </summary>
         public void ForgetDesk(string name)
         {
+            if (IsReadOnly) return;
             try
             {
                 if (string.IsNullOrEmpty(name)) return;
@@ -341,6 +374,7 @@ namespace Clover
         /// <summary>把标签名改掉，同时把磁盘文件夹一起改名。</summary>
         public string RenameDesk(string oldName, string newName)
         {
+            if (IsReadOnly) return "目录迁移待核对，当前只读；请先核对新旧位置";
             try
             {
                 if (!IsSafeName(oldName) || !IsSafeName(newName)) return "名称不合法。";
@@ -398,6 +432,7 @@ namespace Clover
         /// <summary>记录一个图标的坐标（不自动写盘，调用方批量改完再 Save）。</summary>
         public void SetPos(string deskName, string fileName, double x, double y)
         {
+            if (IsReadOnly) return;
             try
             {
                 if (string.IsNullOrEmpty(deskName)) return;
@@ -417,6 +452,7 @@ namespace Clover
         /// <summary>去掉一个已不存在文件的坐标记录。</summary>
         public void RemovePos(string deskName, string fileName)
         {
+            if (IsReadOnly) return;
             try
             {
                 Desk desk;

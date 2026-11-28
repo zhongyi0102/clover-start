@@ -123,7 +123,29 @@ namespace Clover
         /// </summary>
         public static List<SearchResult> Instant(string query)
         {
-            return SearchIndex(query, GetOrBuildIndex());
+            return Instant(query, CancellationToken.None);
+        }
+
+        public static List<SearchResult> Instant(string query, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(query)) return new List<SearchResult>();
+            // A query may stop waiting, but must not cancel the shared index builder.
+            if (!cancellation.CanBeCanceled) return SearchIndex(query, GetOrBuildIndex(), cancellation);
+            WarmAsync();
+            List<SearchResult> source;
+            System.Diagnostics.Stopwatch wait = System.Diagnostics.Stopwatch.StartNew();
+            lock (indexGate)
+            {
+                while (index == null && indexBuilding && wait.ElapsedMilliseconds < 5000)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    Monitor.Wait(indexGate, 50);
+                }
+                source = index;
+            }
+            cancellation.ThrowIfCancellationRequested();
+            return SearchIndex(query, source, cancellation);
         }
 
         internal static List<SearchResult> Snapshot() { return new List<SearchResult>(GetOrBuildIndex()); }
@@ -131,7 +153,7 @@ namespace Clover
         /// <summary>
         /// 在内存索引中匹配。索引首次构建后，后续每次按键不再递归开始菜单或遍历注册表。
         /// </summary>
-        static List<SearchResult> SearchIndex(string query, List<SearchResult> source)
+        static List<SearchResult> SearchIndex(string query, List<SearchResult> source, CancellationToken cancellation)
         {
             List<SearchResult> list = new List<SearchResult>();
             try
@@ -145,15 +167,18 @@ namespace Clover
                 {
                     foreach (SearchResult r in source)
                     {
+                        cancellation.ThrowIfCancellationRequested();
                         if (r == null) continue;
                         TryAdd(list, seen, r.Name, r.Path, r.IsFolder, words, r.Source);
                     }
                 }
 
+                cancellation.ThrowIfCancellationRequested();
                 SearchRanking.Sort(list, query);
                 if (list.Count > MaxInstant)
                     list.RemoveRange(MaxInstant, list.Count - MaxInstant);
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 Log.Warn("即时搜索失败: " + ex.Message);
@@ -453,5 +478,39 @@ namespace Clover
             catch { }
         }
 
+    }
+
+    // Cancel and Dispose are serialized; resources live until the worker finishes.
+    internal sealed class SearchQuerySession
+    {
+        readonly object gate = new object();
+        readonly CancellationTokenSource source = new CancellationTokenSource();
+        readonly CancellationToken token;
+        bool canceled, finished;
+        internal SearchQuerySession() { token = source.Token; }
+        internal CancellationToken Token { get { return token; } }
+        internal bool IsCanceled { get { lock (gate) return canceled; } }
+        internal void Cancel()
+        {
+            lock (gate)
+            {
+                canceled = true;
+                if (!finished) source.Cancel();
+            }
+        }
+        internal void Complete()
+        {
+            lock (gate)
+            {
+                if (finished) return;
+                finished = true;
+                source.Dispose();
+                Monitor.PulseAll(gate);
+            }
+        }
+        internal void Wait(int milliseconds)
+        {
+            lock (gate) { if (!finished && milliseconds > 0) Monitor.Wait(gate, milliseconds); }
+        }
     }
 }

@@ -119,16 +119,14 @@ namespace Clover
                 label + "：构造后页面有内容");
 
             List<string> captionActions = dlg.TestCaptionActions();
-            Check(captionActions.Count == 1,
-                "★" + label + "：标题栏只有一个动作",
+            Check(captionActions.Count == 3,
+                "★" + label + "：长期窗口标题栏有三个动作",
                 string.Join(" / ", captionActions.ToArray()));
-            Check(captionActions.Count == 1 && captionActions[0] == "关闭窗口",
-                "★" + label + "：标题栏只保留关闭",
+            Check(captionActions.Contains("关闭窗口"),
+                "★" + label + "：标题栏提供关闭",
                 string.Join(" / ", captionActions.ToArray()));
-            Check(!captionActions.Contains("最小化窗口")
-                    && !captionActions.Contains("最大化窗口")
-                    && !captionActions.Contains("还原窗口"),
-                "★★" + label + "：标题栏没有最小化/最大化/还原按钮");
+            Check(captionActions.Contains("最小化窗口") && captionActions.Contains("最大化窗口"),
+                "★★" + label + "：成熟标题栏提供最小化与最大化／还原");
 
             // ---- 切到另一个标签 ----
             OrganizeDialog.Tab other = (initial == OrganizeDialog.Tab.Desktop)

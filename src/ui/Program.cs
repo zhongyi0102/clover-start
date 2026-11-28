@@ -16,6 +16,16 @@ namespace Clover
         [STAThread]
         static void Main(string[] args)
         {
+            UiDependencies.Ensure();
+            // 自有任务运行器在日志、单实例及桌面接管之前运行，无界面、不启动归位面板。
+            if (args != null && args.Length == 2 && args[0] == "--startup-run")
+            { Environment.ExitCode = ManagedStartup.Run(args[1]); return; }
+            // 指定项目授权辅助进程：在日志、迁移、单实例、系统接管之前退出。
+            if (args != null && args.Length == 2 && args[0] == "--startup-change")
+            {
+                Environment.ExitCode = StartupElevation.RunHelper(args[1]);
+                return;
+            }
             // Embedded full license keeps single-file distribution compliant.
             if (args != null && Array.Exists(args, delegate(string a) { return a == "--licenses"; }))
             {
@@ -23,6 +33,10 @@ namespace Clover
                 using (Stream stream = assembly.GetManifestResourceStream("CloverStart.MaterialColors.License.txt"))
                 using (StreamReader reader = stream == null ? null : new StreamReader(stream))
                     if (reader != null) MessageBox.Show(reader.ReadToEnd(), AppBrand.Text("四叶草 · Material Color Utilities · Apache-2.0"));
+                foreach (string name in new[] { "WPF-UI-MIT.txt", "DotNet-MIT.txt" })
+                    using (Stream stream = assembly.GetManifestResourceStream("CloverStart.Licenses." + name))
+                    using (StreamReader reader = stream == null ? null : new StreamReader(stream))
+                        if (reader != null) MessageBox.Show(reader.ReadToEnd(), "归位 · " + name);
                 return;
             }
             Stopwatch startupWatch = Stopwatch.StartNew();
@@ -186,9 +200,12 @@ namespace Clover
 
             AppWatcher watcher = null;
             MiniTaskbarWindow miniBar = null;
+            EventWaitHandle showEvent = null, exitEvent = null;
             try
             {
                 ErrorLog.Init(baseDir);
+                FileOperationLifetime.Init(baseDir);
+                Native.Diagnostic = delegate(string msg) { ErrorLog.Diagnostic(msg); };
                 IconCache.Init(baseDir);
                 SystemState.Init(baseDir);
                 TaskbarVisibility.Init(baseDir);
@@ -211,7 +228,9 @@ namespace Clover
 
                 // ---------- 3) 崩溃循环保护 ----------
                 Settings settings = Settings.Load(baseDir);
-                bool safeMode = forceSafeMode || settings.SafeMode || CrashGuard.ShouldEnterSafeMode(baseDir, forceSafeMode);
+                string migrationRecovery = DeskMigrationJournal.Recover(baseDir);
+                if (migrationRecovery != null) ErrorLog.Warn(migrationRecovery);
+                bool safeMode = migrationRecovery != null || forceSafeMode || settings.SafeMode || CrashGuard.ShouldEnterSafeMode(baseDir, forceSafeMode);
                 if (safeMode)
                 {
                     // 安全模式下强制关闭所有会动系统状态的功能。
@@ -247,7 +266,7 @@ namespace Clover
 
                 Application app = new Application();
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                ErrorLog.Bind(app);
+                ErrorLog.Bind(app, delegate { OnExit(baseDir, watcher, miniBar); });
 
                 // 所有退出路径统一走 RestoreSystemState + 清除运行标记
                 app.Exit += delegate { OnExit(baseDir, watcher, miniBar); };
@@ -257,8 +276,8 @@ namespace Clover
                     CrashGuard.EndRun("会话结束");
                 };
 
-                EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
-                EventWaitHandle exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName);
+                showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+                exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName);
 
                 TriggerWindow trigger = new TriggerWindow(baseDir, settings);
                 PanelWindow panel = null;
@@ -316,6 +335,7 @@ namespace Clover
                     // 这些功能仍在启动后立即生效，只是不再阻塞可见反馈。
                     app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
                     {
+                        if (ErrorLog.ShuttingDown) return;
                         watcher.Start();
                         // 旧版使用启动文件夹快捷方式，会被 Explorer 分批延迟。
                         // 首帧后在后台升级为零延迟的用户登录计划任务；新任务
@@ -335,6 +355,7 @@ namespace Clover
                         ResourceWatch.Start();
                         ResourceWatch.Check();
                         if (safeMode) ShowSafeModeTip();
+                        if (migrationRecovery != null) MessageBox.Show(migrationRecovery + "\r\n\r\n已进入安全模式；桌面收纳当前只读，不自动创建目录或改写根目录。请先核对新旧目录和记录。", "目录迁移需要核对", MessageBoxButton.OK, MessageBoxImage.Warning);
                     }));
                 };
 
@@ -350,6 +371,7 @@ namespace Clover
                         {
                             // WaitAny 返回下标：0 = 显示面板，1 = 请求退出
                             int which = WaitHandle.WaitAny(events);
+                            if (ErrorLog.ShuttingDown) return;
                             if (which == 1)
                             {
                                 // 优雅退出：走 Shutdown 才会触发 app.Exit -> OnExit 清理，
@@ -363,10 +385,11 @@ namespace Clover
                             }
                             app.Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(delegate
                             {
+                                if (ErrorLog.ShuttingDown) return;
                                 trigger.ShowPanel();
                             }));
                         }
-                        catch { }
+                        catch { if (ErrorLog.ShuttingDown) return; }
                     }
                 });
                 waiter.IsBackground = true;
@@ -382,6 +405,8 @@ namespace Clover
             }
             catch (Exception ex)
             {
+                ErrorLog.ShuttingDown = true;
+                FileOps.RequestShutdown();
                 ErrorLog.Hook(ex, "启动");
                 CrashGuard.RecordCrash();
                 TaskbarVisibility.RestoreSystemState("启动失败");
@@ -399,34 +424,52 @@ namespace Clover
             {
                 // 最后一道保险：无论怎么退出都还原系统状态
                 OnExit(baseDir, watcher, miniBar);
-                GC.KeepAlive(instanceMutex);
+                // UI is already closed. Give submitted batches a bounded opportunity
+                // to persist results, then release the single-instance lock BEFORE restart.
+                bool drained = FileOperationLifetime.WaitForPending(2000);
+                if (!drained) ErrorLog.Warn("退出时搬运、删除或撤销仍未返回；记录保留在 config\\file-operation-state.json，请核对原位置、目标和回收站，不会自动重试");
+                if (exitEvent != null) Cleanup(delegate { exitEvent.Set(); });
+                if (showEvent != null) showEvent.Dispose();
+                if (exitEvent != null) exitEvent.Dispose();
+                try { instanceMutex.ReleaseMutex(); } catch { }
+                instanceMutex.Dispose();
+                if (ErrorLog.Recovery.RestartRequested && drained)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(typeof(Program).Assembly.Location, "--safe-mode --show")
+                        { UseShellExecute = false, WorkingDirectory = exeDir });
+                    }
+                    catch (Exception ex) { ErrorLog.Hook(ex, "安全模式重启失败"); }
+                }
+                else if (ErrorLog.Recovery.RestartRequested)
+                {
+                    try { MessageBox.Show("文件操作尚未返回，已退出但未自动重启。请核对记录及文件位置后手动启动安全模式。", "未自动重启", MessageBoxButton.OK, MessageBoxImage.Warning); } catch { }
+                }
             }
         }
 
         /// <summary>统一的退出清理：停监听、还原系统状态、清除运行标记。</summary>
         static void OnExit(string baseDir, AppWatcher watcher, MiniTaskbarWindow miniBar)
         {
-            try
-            {
-                // 第一件事：标记正在关停。
-                // 之后各定时器的回调会自查这个标记并直接返回 ——
-                // 否则它们会继续碰已关闭的窗口，抛出的异常会被记成崩溃计数，
-                // 连退 3 次就误判成"连续崩溃"进入安全模式（干净退出不该这样）。
-                ErrorLog.ShuttingDown = true;
+            // 先禁止迟到回调和新文件操作，再逐项清理；某项失败不能跳过系统还原。
+            ErrorLog.ShuttingDown = true;
+            FileOps.RequestShutdown();
+            Cleanup(OverlayGate.Stop);
+            if (watcher != null) Cleanup(watcher.Stop);
+            if (miniBar != null) Cleanup(miniBar.StopRefresh);
+            Cleanup(ResourceWatch.Stop);
+            Cleanup(delegate { TaskbarVisibility.RestoreSystemState("程序退出"); });
+            Cleanup(Guard.Stop);
+            Cleanup(Heartbeat.Stop);
+            Cleanup(delegate { Heartbeat.Cleanup(baseDir); });
+            // 已经记录的崩溃历史保留；只清除运行标记，避免下次启动重复计数。
+            Cleanup(delegate { CrashGuard.EndRun(ErrorLog.Recovery.IsFaulted ? "界面异常后退出" : "程序退出"); });
+        }
 
-                OverlayGate.Stop();
-                if (watcher != null) watcher.Stop();
-                if (miniBar != null) miniBar.StopRefresh();
-                ResourceWatch.Stop();
-                // 先恢复系统任务栏，再协作式停看门狗；默认模式两者都只是快速空操作。
-                TaskbarVisibility.RestoreSystemState("程序退出");
-                Guard.Stop();
-                Heartbeat.Stop();
-                Heartbeat.Cleanup(baseDir);
-                // 清除运行标记：表示这次是干净退出，下次启动不算异常退出
-                CrashGuard.EndRun("正常退出");
-            }
-            catch { }
+        static void Cleanup(Action action)
+        {
+            try { action(); } catch (Exception ex) { ErrorLog.Warn("退出清理失败: " + ex.Message); }
         }
 
         /// <summary>安全模式提示：弹一次，告知已降级运行。</summary>
@@ -459,6 +502,7 @@ namespace Clover
                 t.Tick += delegate
                 {
                     t.Stop();
+                    if (ErrorLog.ShuttingDown) return;
                     CrashGuard.MarkStable();
                 };
                 t.Start();

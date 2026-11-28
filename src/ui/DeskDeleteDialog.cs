@@ -44,7 +44,7 @@ namespace Clover
 
             try
             {
-                Window dlg = new Window();
+                Window dlg = AppWindows.Create(AppWindowKind.Confirmation);
                 dlg.Title = "删除标签";
                 dlg.Width = 460;
                 dlg.Height = 260;
@@ -121,7 +121,7 @@ namespace Clover
                     try { bCancel.Focus(); } catch { }
                 };
 
-                dlg.ShowDialog();
+                DialogChrome.Attach(dlg); dlg.ShowDialog();
             }
             catch (Exception ex)
             {

@@ -410,7 +410,10 @@ namespace Clover
                         break;
                     }
                 };
-                timer.Start(); AppearanceDialog.Show(panel, root, s, panel, null); timer.Stop();
+                timer.Start(); AppearanceDialog.Show(panel, root, s, panel, null);
+                DateTime inspectionDeadline = DateTime.UtcNow.AddSeconds(5);
+                while (!inspected && DateTime.UtcNow < inspectionDeadline) { Pump(); System.Threading.Thread.Sleep(10); }
+                timer.Stop();
                 Check(inspected, "actual appearance dialog inspected and closed");
             }
             catch (Exception ex) { Check(false, "actual panel/dialog: " + ex.ToString()); }

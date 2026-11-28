@@ -276,10 +276,16 @@ namespace Clover
         /// 调用方才能安全地改 root。
         /// </summary>
         public static Result Migrate(string oldRoot, string newRoot, IEnumerable<string> deskNames)
+        { return Migrate(oldRoot, newRoot, deskNames, null); }
+
+        public static Result Migrate(string oldRoot, string newRoot, IEnumerable<string> deskNames, string baseDir)
         {
             Result r = new Result();
+            FileOperationLifetime.Scope scope = null;
+            DeskMigrationJournal journal = null;
             try
             {
+                scope = FileOperationLifetime.Enter("迁移目录 " + oldRoot + " → " + newRoot);
                 if (string.IsNullOrEmpty(oldRoot) || string.IsNullOrEmpty(newRoot) || deskNames == null)
                     return r;
 
@@ -333,6 +339,7 @@ namespace Clover
                 }
 
                 if (r.Failed.Count > 0) return r;   // 预检就不过，一个都不搬
+                if (baseDir != null) journal = DeskMigrationJournal.Prepare(baseDir, oldRoot, newRoot, todo);
 
                 // ---- 2. 真搬 ----
                 List<string> done = new List<string>();
@@ -341,6 +348,8 @@ namespace Clover
                     string src = Path.Combine(oldRoot, name);
                     string dst = Path.Combine(newRoot, name);
                     int files = CountFiles(src);
+                    if (FileOperationLifetime.CancellationRequested) throw new OperationCanceledException("迁移已停止");
+                    if (journal != null) journal.Before(name);
 
                     VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, dst);
                     if (!moved.Ok)
@@ -351,6 +360,7 @@ namespace Clover
                     }
 
                     done.Add(name);
+                    if (journal != null) journal.After(name);
                     r.MovedDesks++;
                     r.MovedFiles += files;
                     try { Log.Info("桌面存放目录迁移: " + src + " → " + dst); }
@@ -360,6 +370,13 @@ namespace Clover
                 // ---- 3. 有失败 → 把搬成功的搬回去 ----
                 if (r.Failed.Count > 0 && done.Count > 0)
                 {
+                    if (journal != null)
+                    {
+                        string recovery = DeskMigrationJournal.Recover(baseDir);
+                        if (recovery != null) r.Reasons.Add(recovery);
+                        r.MovedDesks = 0; r.MovedFiles = 0;
+                        return r;
+                    }
                     int rolledBack = 0;
                     foreach (string name in done)
                     {
@@ -381,14 +398,19 @@ namespace Clover
                     catch { }
                 }
 
+                if (journal != null && r.AllOk) journal.Ready();
+
                 return r;
             }
             catch (Exception ex)
             {
                 r.Failed.Add("(整体)");
                 r.Reasons.Add(ex.Message);
+                if (scope != null) scope.Fail();
+                if (journal != null) r.Reasons.Add("迁移记录已保留，下次启动将核对新旧位置；不会覆盖冲突项目");
                 return r;
             }
+            finally { if (scope != null) scope.Dispose(); }
         }
 
         /// <summary>

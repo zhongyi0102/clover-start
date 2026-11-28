@@ -40,6 +40,8 @@ namespace Clover
         StackPanel movesList;
         Border pendingBox;
         TextBlock pendingText;
+        bool moveRestorePending;
+        bool hostClosed;
 
         /// <summary>页面内容（由外壳放进 ContentControl）。</summary>
         public FrameworkElement Content { get; private set; }
@@ -51,6 +53,7 @@ namespace Clover
             this.watcher = watcher;
             this.onChanged = onChanged;
             this.panel = panel;
+            host.Closed += delegate { hostClosed = true; };
 
             BuildUi();
         }
@@ -187,8 +190,10 @@ namespace Clover
             {
                 keepList.Children.Clear();
 
-                List<string> list = settings.DesktopKeepTargets ?? new List<string>();
-                if (list.Count == 0 && settings.DesktopKeepPaths.Count == 0)
+                List<string> list;
+                string[] keptPaths;
+                lock (settings) { list = new List<string>(settings.DesktopKeepTargets ?? new List<string>()); keptPaths = settings.DesktopKeepPaths.ToArray(); }
+                if (list.Count == 0 && keptPaths.Length == 0)
                 {
                     keepList.Children.Add(Ui.T("（空）", 11, Ui.Sub));
                     return;
@@ -198,7 +203,7 @@ namespace Clover
                 {
                     keepList.Children.Add(MakeKeepRow(key));
                 }
-                foreach (string path in settings.DesktopKeepPaths.ToArray())
+                foreach (string path in keptPaths)
                 {
                     Grid row = new Grid();
                     row.ColumnDefinitions.Add(new ColumnDefinition());
@@ -244,8 +249,7 @@ namespace Clover
             {
                 try
                 {
-                    DesktopKeep.RemoveKey(settings.DesktopKeepTargets, captured);
-                    settings.Save();
+                    lock (settings) { DesktopKeep.RemoveKey(settings.DesktopKeepTargets, captured); settings.Save(); }
                     RefreshKeepList();
                     Notify();
                 }
@@ -282,9 +286,13 @@ namespace Clover
         {
             try
             {
-                int n = DesktopKeep.Prune(settings.DesktopKeepTargets);
-                n += settings.DesktopKeepPaths.RemoveAll(p => !System.IO.File.Exists(p) && !System.IO.Directory.Exists(p));
-                settings.Save();
+                int n;
+                lock (settings)
+                {
+                    n = DesktopKeep.Prune(settings.DesktopKeepTargets);
+                    n += settings.DesktopKeepPaths.RemoveAll(p => !System.IO.File.Exists(p) && !System.IO.Directory.Exists(p));
+                    settings.Save();
+                }
                 RefreshKeepList();
                 Notify();
 
@@ -303,7 +311,8 @@ namespace Clover
             {
                 removedList.Children.Clear();
 
-                List<object> list = settings.DesktopRemoved ?? new List<object>();
+                List<object> list;
+                lock (settings) list = new List<object>(settings.DesktopRemoved ?? new List<object>());
                 if (list.Count == 0)
                 {
                     removedList.Children.Add(Ui.T("（空）", 11, Ui.Sub));
@@ -359,23 +368,18 @@ namespace Clover
                 //   反过来的话 watcher 会在还原瞬间把它当新快捷方式移走
                 DesktopWorkspace.Keep(settings, path);
 
-                int n = UndoBar.RestoreFromRecycleBin(new List<string> { path });
-                if (n > 0)
+                RecycleReceipt receipt = RecycleReceipt.FromRecord(d);
+                UndoBar.RestoreReceiptsAsync(new List<RecycleReceipt> { receipt }, dlg.Dispatcher, delegate(RecycleRestore.Result result)
                 {
-                    settings.DesktopRemoved.Remove(d);
-                    settings.Save();
-                }
-
-                RefreshLists();
-                Notify();
-
-                if (n == 0)
+                    if (!dlg.IsVisible) return;
+                    RefreshLists(); Notify();
+                    if (result.Restored == 0)
+                        MessageBox.Show(dlg, result.Message + "\r\n（已加入保留名单，手动还原后不会再被移除）",
+                            AppBrand.Text("四叶草 · 恢复"), MessageBoxButton.OK, MessageBoxImage.Information);
+                }, delegate(RecycleRestore.Result result)
                 {
-                    MessageBox.Show(dlg,
-                        "自动还原失败。\r\n\r\n请手动到回收站右键该文件 → 还原。\r\n"
-                        + "（已加入保留名单，还原后不会再被移除）",
-                        AppBrand.Text("四叶草 · 恢复"), MessageBoxButton.OK, MessageBoxImage.Information);
-                }
+                    if (result.Restored > 0) lock (settings) { settings.DesktopRemoved.Remove(d); settings.Save(); }
+                });
             }
             catch (Exception ex) { Ui.LogError(ex, "恢复已移除项"); }
         }
@@ -412,7 +416,9 @@ namespace Clover
         void RefreshMoves()
         {
             movesList.Children.Clear();
-            foreach (object item in settings.DesktopMoves.ToArray())
+            object[] records;
+            lock (settings) records = settings.DesktopMoves.ToArray();
+            foreach (object item in records)
             {
                 Dictionary<string, object> record = item as Dictionary<string, object>;
                 if (record == null) continue;
@@ -420,22 +426,38 @@ namespace Clover
                 Grid row = new Grid();
                 row.ColumnDefinitions.Add(new ColumnDefinition());
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                TextBlock text = Ui.T(Str(record, "action") + " · " + PathName(to) + " · " + Str(record, "time"), 10.5, Ui.Fg);
+                bool partial = Str(record, "partial") == "True";
+                bool hasReceipt = !string.IsNullOrEmpty(Str(record, "identity")) && !string.IsNullOrEmpty(Str(record, "fingerprint"));
+                TextBlock text = Ui.T(Str(record, "action") + " · " + PathName(to) + " · " + Str(record, "time")
+                    + (partial ? " · 部分完成，请核对两处" : !hasReceipt ? " · 旧记录，请手动核对" : ""), 10.5, Ui.Fg);
                 text.TextTrimming = TextTrimming.CharacterEllipsis;
                 text.ToolTip = from + " → " + to;
                 row.Children.Add(text);
-                Button restore = SmallButton("还原移动", delegate
+                Button restore = null;
+                restore = SmallButton("还原移动", async delegate
                 {
-                    if (!TextPromptDialog.Confirm(dlg, "还原移动", "将此项目移回原位置？同名不覆盖，桌面项目将加入例外。\r\n" + from, "还原移动")) return;
+                    if (moveRestorePending || (panel != null && (panel.DeskTransferPending || panel.DeskStorageReadOnly))) return;
+                    if (!TextPromptDialog.Confirm(dlg, "还原移动", "核对身份与内容后移回原位置；原位置被占用就停止，不覆盖、不改名。桌面项目将加入例外。\r\n" + from, "还原移动")) return;
+                    moveRestorePending = true;
+                    if (panel != null) panel.DeskTransferPending = true;
+                    restore.IsEnabled = false;
+                    TextBlock label = restore.Content as TextBlock;
+                    if (label != null) label.Text = "核对还原中…";
+                    try
+                    {
                     string parent = System.IO.Path.GetDirectoryName(from);
-                    if (!System.IO.Directory.Exists(parent)) { MessageBox.Show(dlg, "原目录已不存在，未移动。请先确认位置。", AppBrand.Text("四叶草")); return; }
-                    string target = DeskCollector.MakeUniqueTarget(parent, System.IO.Path.GetFileName(from), System.IO.Directory.Exists(to));
-                    if (DeskCollector.DesktopDirs().Exists(p => string.Equals(p, parent, StringComparison.OrdinalIgnoreCase))) DesktopWorkspace.Keep(settings, target);
-                    VerifiedFileMove.Result result = VerifiedFileMove.Move(to, target);
-                    if (result.Ok) { settings.DesktopMoves.Remove(record); settings.Save(); RefreshMoves(); RefreshKeepList(); Notify(); }
-                    else MessageBox.Show(dlg, "未还原：" + result.Message, AppBrand.Text("四叶草"));
+                    bool desktop = DeskCollector.DesktopDirs().Exists(p => string.Equals(p, parent, StringComparison.OrdinalIgnoreCase));
+                    VerifiedFileMove.Result result = await FileOperationLifetime.RunStaAsync("还原移动", () => DesktopWorkspace.RestoreMove(settings, record, desktop));
+                    if (hostClosed || ErrorLog.ShuttingDown) return;
+                    RefreshMoves(); RefreshKeepList(); Notify();
+                    if (!result.Ok || !string.IsNullOrEmpty(result.Message)) MessageBox.Show(dlg, result.Message + "\r\n" + to + " ↔ " + from, AppBrand.Text("四叶草"));
+                    }
+                    catch (Exception ex) { if (!hostClosed && !ErrorLog.ShuttingDown) MessageBox.Show(dlg, "未还原：" + ex.Message, AppBrand.Text("四叶草")); }
+                    finally { moveRestorePending = false; if (panel != null) panel.DeskTransferPending = false; if (!hostClosed && !ErrorLog.ShuttingDown) RefreshMoves(); }
                 });
-                restore.IsEnabled = System.IO.File.Exists(to) || System.IO.Directory.Exists(to);
+                restore.IsEnabled = !moveRestorePending && !partial && hasReceipt && (panel == null || (!panel.DeskTransferPending && !panel.DeskStorageReadOnly))
+                    && (System.IO.File.Exists(to) || System.IO.Directory.Exists(to));
+                restore.ToolTip = partial ? "部分完成不能自动还原，请核对源和目标" : !hasReceipt ? "旧记录没有身份凭证，不能自动还原" : "核对文件身份与内容；原位置冲突则停止";
                 Grid.SetColumn(restore, 1); row.Children.Add(restore);
                 movesList.Children.Insert(0, row);
             }

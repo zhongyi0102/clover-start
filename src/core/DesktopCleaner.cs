@@ -132,6 +132,8 @@ namespace Clover
         /// </summary>
         public int PruneKeepList()
         {
+            if (settings == null) return 0;
+            lock (settings)
             try
             {
                 if (settings == null || settings.DesktopKeepTargets == null) return 0;
@@ -365,6 +367,11 @@ namespace Clover
 
         void ProcessBatch(List<string> batch)
         {
+            if (DeskMigrationJournal.IsPending(settings.BaseDirectory)) return;
+            FileOperationLifetime.Scope scope;
+            try { scope = FileOperationLifetime.Enter("回收桌面快捷方式"); } catch (Exception) { return; }
+            using (scope)
+            {
             List<Dictionary<string, object>> removedOk = new List<Dictionary<string, object>>();
 
             foreach (string path in batch)
@@ -386,22 +393,28 @@ namespace Clover
 
                 try
                 {
-                    if (OnRemoved != null) OnRemoved(removedOk);
+                    if (!FileOperationLifetime.Stopping && OnRemoved != null) OnRemoved(removedOk);
                 }
                 catch (Exception ex)
                 {
                     try { Log.Warn("桌面移除回调失败: " + ex.Message); } catch { }
                 }
             }
+            }
         }
 
         // 显式收纳不依赖自动开关，但复用同样的身份核对与回收站安全路径。
         public bool CleanManual(string path)
         {
+            FileOperationLifetime.Scope scope;
+            try { scope = FileOperationLifetime.Enter("回收桌面入口 " + path); } catch (Exception) { return false; }
+            using (scope)
+            {
             List<Dictionary<string, object>> removed = new List<Dictionary<string, object>>();
             bool ok = ProcessOne(path, removed);
             if (ok) { SaveSettings(); NotifyShell(); }
             return ok;
+            }
         }
 
         /// <summary>处理单个文件。返回是否真的移除了。</summary>
@@ -409,15 +422,20 @@ namespace Clover
         {
             try
             {
+                if (settings.DesktopOperationsSuspended || DeskMigrationJournal.IsPending(settings.BaseDirectory)) return false;
+                if (FileOperationLifetime.CancellationRequested) return false;
                 if (!File.Exists(path)) return false;
                 if (!IsTargetExt(path)) return false;
                 if (IsTempFile(path)) return false;
                 if (IsExempt(path)) return false;
 
                 // ★ 保留名单：永远跳过
-                if (DesktopKeep.IsKept(settings.DesktopKeepTargets, path)) return false;
-                if (settings.DesktopKeepPaths.Exists(p => string.Equals(DesktopKeep.NormalizeKey(p),
-                    DesktopKeep.NormalizeKey(path), StringComparison.OrdinalIgnoreCase))) return false;
+                lock (settings)
+                {
+                    if (DesktopKeep.IsKept(settings.DesktopKeepTargets, path)) return false;
+                    if (settings.DesktopKeepPaths.Exists(p => string.Equals(DesktopKeep.NormalizeKey(p),
+                        DesktopKeep.NormalizeKey(path), StringComparison.OrdinalIgnoreCase))) return false;
+                }
                 if (!WaitUnlocked(path)) return false;
                 if (DesktopContentRules.Classify(path) != DesktopContentKind.Application) return false;
                 string fingerprint = DesktopContentRules.Fingerprint(path);
@@ -435,7 +453,7 @@ namespace Clover
 
                 if (!r.Ok)
                 {
-                    if (isPublic)
+                    if (isPublic && !FileOperationLifetime.CancellationRequested)
                     {
                         // 公共桌面被拒：不自动提权、不弹 UAC，记为待处理
                         AddPending(path, target);
@@ -455,9 +473,10 @@ namespace Clover
                 rec["targetPath"] = target ?? "";
                 rec["removedAt"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 rec["fromPublic"] = isPublic;
+                RecycleReceipt receipt = r.Items.Count == 1 ? r.Items[0].Receipt : null;
+                if (receipt != null) receipt.Store(rec);
 
-                settings.DesktopRemoved.Add(rec);
-                TrimRemoved();
+                lock (settings) { settings.DesktopRemoved.Add(rec); TrimRemoved(); }
                 removedOk.Add(rec);
 
                 return true;
@@ -477,6 +496,7 @@ namespace Clover
         {
             for (int i = 0; i < MaxRetries; i++)
             {
+                if (FileOperationLifetime.CancellationRequested) return false;
                 try
                 {
                     using (FileStream fs = new FileStream(path, FileMode.Open,
@@ -501,6 +521,7 @@ namespace Clover
 
         void AddPending(string path, string target)
         {
+            lock (settings)
             try
             {
                 // 已有同路径的待处理项 → 不重复加
@@ -552,6 +573,7 @@ namespace Clover
         /// </summary>
         public void SweepOnce(string reason)
         {
+            if (settings != null && DeskMigrationJournal.IsPending(settings.BaseDirectory)) return;
             try
             {
                 if (settings == null || !settings.DesktopCleanEnabled) return;
@@ -739,16 +761,20 @@ namespace Clover
         /// <summary>
         /// 处理待处理的公共桌面快捷方式（用户在设置里点了「点此处理」之后调用）。
         ///
-        /// 提权删除是**永久删除**，调用方必须已经明确提示过用户。
+        /// 提权操作仍进入回收站，调用方应明确说明会显示 Windows 权限提示。
         /// </summary>
         public int ProcessPendingAdmin(out int failed)
         {
             failed = 0;
             int ok = 0;
+            FileOperationLifetime.Scope scope = null;
             try
             {
+                scope = FileOperationLifetime.Enter("提权回收桌面入口");
                 List<object> pend = new List<object>(settings.DesktopPendingAdmin);
                 List<object> stillFail = new List<object>();
+                List<object> ready = new List<object>();
+                List<string> paths = new List<string>();
 
                 foreach (object o in pend)
                 {
@@ -758,7 +784,6 @@ namespace Clover
                     string path = d.ContainsKey("lnkPath") ? Convert.ToString(d["lnkPath"]) : null;
                     if (string.IsNullOrWhiteSpace(path)) continue;
 
-                    string err;
                     string fingerprint = DesktopContentRules.Fingerprint(path);
                     if (DesktopContentRules.Classify(path) != DesktopContentKind.Application
                         || string.IsNullOrEmpty(fingerprint)
@@ -769,24 +794,35 @@ namespace Clover
                         failed++;
                         continue;
                     }
-                    if (Elevation.DeleteAsAdmin(path, out err))
-                    {
-                        ok++;
+                    ready.Add(o);
+                    paths.Add(path);
+                }
 
-                        // 记入已移除
-                        d["removedAt"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                        settings.DesktopRemoved.Add(d);
-                    }
-                    else
+                FileOps.OpResult recycled = paths.Count == 0 ? null
+                    : FileOps.DeleteElevated(paths, null, IntPtr.Zero);
+                for (int i = 0; i < ready.Count; i++)
+                {
+                    object o = ready[i];
+                    Dictionary<string, object> d = o as Dictionary<string, object>;
+                    string path = paths[i];
+                    FileOps.ItemResult item = recycled == null ? null : recycled.Items.Find(delegate(FileOps.ItemResult value)
+                    {
+                        return value != null && string.Equals(value.Path, path, StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (item == null || item.Outcome != FileOps.ItemOutcome.Succeeded)
                     {
                         failed++;
                         stillFail.Add(o);
+                        continue;
                     }
+
+                    ok++;
+                    d["removedAt"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    if (item.Receipt != null) item.Receipt.Store(d);
+                    lock (settings) settings.DesktopRemoved.Add(d);
                 }
 
-                settings.DesktopPendingAdmin = stillFail;
-                TrimRemoved();
-                SaveSettings();
+                lock (settings) { settings.DesktopPendingAdmin = stillFail; TrimRemoved(); SaveSettings(); }
 
                 if (ok > 0) NotifyShell();
             }
@@ -794,6 +830,7 @@ namespace Clover
             {
                 try { Log.Warn("提权处理待办失败: " + ex.Message); } catch { }
             }
+            finally { if (scope != null) { if (failed > 0) scope.Fail(); scope.Dispose(); } }
             return ok;
         }
 

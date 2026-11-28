@@ -18,7 +18,7 @@ namespace Clover
     {
         internal const string TaskName = "CloverStart";
         internal const string LegacyShortcutName = "四叶草启动器.lnk";
-        static readonly object Gate = new object();
+        static readonly object Gate = StartupStateHub.Gate;
 
         internal sealed class TaskInfo
         {
@@ -30,6 +30,7 @@ namespace Clover
             public string Arguments;
             public string WorkingDirectory;
             public bool PolicyValid = true;
+            public string DefinitionFingerprint = "";
         }
 
         internal sealed class TaskPlan
@@ -53,20 +54,30 @@ namespace Clover
             TaskInfo ReadTask();
             void RegisterTask(TaskPlan plan);
             void DeleteTask();
+            void SetTaskEnabled(TaskInfo expected, bool enabled);
             bool LegacyShortcutExists();
             void CreateLegacyShortcut(string executablePath, string workingDirectory);
             void DeleteLegacyShortcut();
+            void SetLegacyEnabled(bool enabled);
+        }
+
+        internal interface ILegacyApproval
+        {
+            bool LegacyEnabled();
         }
 
         internal sealed class State
         {
             public bool ScheduledTaskValid;
+            public bool TaskExists, TaskEnabled;
             public bool LegacyShortcutExists;
             public string Error;
+            public string ConfigurationIssue;
+            public bool Known { get { return string.IsNullOrEmpty(Error); } }
 
             public bool Enabled
             {
-                get { return ScheduledTaskValid || LegacyShortcutExists; }
+                get { return TaskEnabled || LegacyShortcutExists; }
             }
 
             public string Mode
@@ -74,7 +85,9 @@ namespace Clover
                 get
                 {
                     if (ScheduledTaskValid) return "登录计划任务（快速）";
+                    if (TaskEnabled) return "登录计划任务 · 配置需核对";
                     if (LegacyShortcutExists) return "启动文件夹（兼容）";
+                    if (!Known) return "状态未知";
                     return "未启用";
                 }
             }
@@ -135,7 +148,11 @@ namespace Clover
             try
             {
                 TaskInfo task = platform.ReadTask();
+                state.TaskExists = task != null && task.Exists;
+                state.TaskEnabled = state.TaskExists && task.Enabled;
                 state.ScheduledTaskValid = IsTaskValid(task, executablePath);
+                if (state.TaskEnabled && !state.ScheduledTaskValid)
+                    state.ConfigurationIssue = "任务在 Windows 中已启用，但路径、参数、触发条件或快速启动策略需核对；不会自动重写定义。";
             }
             catch (Exception ex)
             {
@@ -144,7 +161,8 @@ namespace Clover
 
             try
             {
-                state.LegacyShortcutExists = platform.LegacyShortcutExists();
+                ILegacyApproval approval = platform as ILegacyApproval;
+                state.LegacyShortcutExists = platform.LegacyShortcutExists() && (approval == null || approval.LegacyEnabled());
             }
             catch (Exception ex)
             {
@@ -155,13 +173,39 @@ namespace Clover
 
         public static Result Enable(string executablePath)
         {
-            lock (Gate)
-            {
-                return Enable(executablePath, new WindowsPlatform());
-            }
+            return Notify(delegate { lock (Gate) return Enable(executablePath, new WindowsPlatform()); });
         }
 
         internal static Result Enable(string executablePath, IPlatform platform)
+        {
+            try
+            {
+                TaskInfo task = platform.ReadTask();
+                if (task != null && task.Exists)
+                {
+                    bool wasEnabled = task.Enabled;
+                    if (!PathsEqual(task.ExecutablePath, executablePath) || !string.IsNullOrWhiteSpace(task.Arguments))
+                        return Failed("已有归位任务的目标或参数异常，请先在启动项管理／任务计划程序中核对；不自动覆盖定义。");
+                    if (!task.Enabled) platform.SetTaskEnabled(task, true);
+                    TaskInfo after = platform.ReadTask();
+                    if (after == null || !after.Exists || !after.Enabled || !SameTaskDefinition(task, after)) return Failed("启用结果未确认，请刷新核对。");
+                    return new Result { Success = true, Changed = !wasEnabled, UsingScheduledTask = true,
+                        Message = IsTaskValid(after, executablePath) ? "已启用归位开机自启（保留任务定义）" : "已启用 · 配置需核对；保留原触发条件和参数。" };
+                }
+                if (platform.LegacyShortcutExists())
+                {
+                    ILegacyApproval approval = platform as ILegacyApproval;
+                    bool wasEnabled = approval == null || approval.LegacyEnabled();
+                    if (!wasEnabled) platform.SetLegacyEnabled(true);
+                    if (!platform.LegacyShortcutExists() || approval != null && !approval.LegacyEnabled()) return Failed("兼容自启启用结果未确认，请刷新核对。");
+                    return new Result { Success = true, Changed = !wasEnabled, UsingLegacyFallback = true, Message = "已启用兼容自启（保留快捷方式）" };
+                }
+                return RegisterFast(executablePath, platform);
+            }
+            catch (Exception ex) { return Failed("启用自启失败，请刷新核对：" + FriendlyMessage(ex)); }
+        }
+
+        static Result RegisterFast(string executablePath, IPlatform platform)
         {
             string exe;
             try
@@ -209,7 +253,8 @@ namespace Clover
                 {
                     if (!platform.LegacyShortcutExists())
                         platform.CreateLegacyShortcut(exe, working);
-                    if (platform.LegacyShortcutExists())
+                    ILegacyApproval approval = platform as ILegacyApproval;
+                    if (platform.LegacyShortcutExists() && (approval == null || approval.LegacyEnabled()))
                     {
                         return new Result
                         {
@@ -226,19 +271,64 @@ namespace Clover
                         + "；兼容模式也失败：" + FriendlyMessage(fallbackError));
                 }
 
-                return Failed("设置开机自启失败：" + FriendlyMessage(taskError));
+                return Failed("设置开机自启失败；兼容快捷方式可能已被系统禁用，请在启动项管理或系统设置中核对：" + FriendlyMessage(taskError));
             }
         }
 
         public static Result Disable()
         {
-            lock (Gate)
-            {
-                return Disable(new WindowsPlatform());
-            }
+            return Notify(delegate { lock (Gate) return Disable(new WindowsPlatform()); });
         }
 
         internal static Result Disable(IPlatform platform)
+        {
+            bool changed = false;
+            string errors = "";
+            try
+            {
+                TaskInfo task = platform.ReadTask();
+                if (task != null && task.Exists && task.Enabled)
+                { platform.SetTaskEnabled(task, false); changed = true; }
+                TaskInfo after = platform.ReadTask();
+                if (after != null && after.Exists && after.Enabled || task != null && task.Exists && !SameTaskDefinition(task, after))
+                    throw new IOException("任务禁用结果或定义未确认。");
+            }
+            catch (Exception ex) { errors = FriendlyMessage(ex); }
+            try
+            {
+                if (platform.LegacyShortcutExists())
+                {
+                    ILegacyApproval approval = platform as ILegacyApproval;
+                    if (approval == null || approval.LegacyEnabled()) { platform.SetLegacyEnabled(false); changed = true; }
+                    if (approval == null || approval.LegacyEnabled()) throw new IOException("兼容快捷方式禁用结果未确认。");
+                }
+            }
+            catch (Exception ex) { errors += (errors.Length > 0 ? "；" : "") + FriendlyMessage(ex); }
+            return new Result { Success = errors.Length == 0, Changed = changed,
+                Message = errors.Length == 0 ? "已禁用归位开机自启；保留定义，不结束当前进程。" : "部分结果未确认，请刷新核对：" + errors };
+        }
+
+        static bool SameTaskDefinition(TaskInfo a, TaskInfo b)
+        {
+            return a != null && b != null && a.Exists == b.Exists && a.DefinitionFingerprint == b.DefinitionFingerprint
+                && a.ExecutablePath == b.ExecutablePath && a.Arguments == b.Arguments && a.WorkingDirectory == b.WorkingDirectory
+                && a.HasLogonTrigger == b.HasLogonTrigger && a.HasExecAction == b.HasExecAction && a.PolicyValid == b.PolicyValid;
+        }
+
+        static Result Notify(Func<Result> work)
+        {
+            Result result = work();
+            if (result.Changed || !result.Success) StartupStateHub.Publish();
+            return result;
+        }
+
+        /// <summary>仅用于明确的回滚／移除流程，普通开关不得调用。</summary>
+        public static Result Remove()
+        {
+            return Notify(delegate { lock (Gate) return Remove(new WindowsPlatform()); });
+        }
+
+        internal static Result Remove(IPlatform platform)
         {
             bool changed = false;
             string errors = "";
@@ -301,16 +391,16 @@ namespace Clover
 
         public static Result MigrateLegacy(string executablePath)
         {
-            lock (Gate)
-            {
-                return MigrateLegacy(executablePath, new WindowsPlatform());
-            }
+            return Notify(delegate { lock (Gate) return MigrateLegacy(executablePath, new WindowsPlatform()); });
         }
 
         internal static Result MigrateLegacy(string executablePath, IPlatform platform)
         {
             try
             {
+                ILegacyApproval approval = platform as ILegacyApproval;
+                if (platform.LegacyShortcutExists() && approval != null && !approval.LegacyEnabled())
+                    return new Result { Success = true, Changed = false, Message = "旧启动快捷方式已被系统禁用或状态未知，保持原状态，不自动迁移。" };
                 if (!platform.LegacyShortcutExists())
                 {
                     State state = Inspect(executablePath, platform);
@@ -328,7 +418,13 @@ namespace Clover
                 return Failed("检查旧自启方式失败：" + FriendlyMessage(ex));
             }
 
-            Result result = Enable(executablePath, platform);
+            // 已存在的任务（含用户禁用任务）不通过旧快捷方式迁移重写或重新启用。
+            TaskInfo existing;
+            try { existing = platform.ReadTask(); }
+            catch (Exception ex) { return Failed("任务状态不可读，不迁移：" + FriendlyMessage(ex)); }
+            if (existing != null && existing.Exists)
+                return new Result { Success = true, Changed = false, Message = "已有登录任务，保留系统状态和兼容入口，不自动迁移。" };
+            Result result = RegisterFast(executablePath, platform);
             if (result.UsingLegacyFallback)
             {
                 // 迁移失败但旧自启仍在，不算功能损坏；调用方可记录诊断并在下次重试。
@@ -397,6 +493,8 @@ namespace Clover
             }
 
             info.PolicyValid = IsTaskPolicyValid(doc, ns, logon);
+            foreach (XmlNode enabled in doc.SelectNodes("/t:Task/t:Settings/t:Enabled", ns)) enabled.ParentNode.RemoveChild(enabled);
+            info.DefinitionFingerprint = StartupManager.Hash(doc.OuterXml);
             return info;
         }
 
@@ -473,7 +571,7 @@ namespace Clover
         }
 
         /// <summary>Windows Task Scheduler 2.0 + WScript.Shell 的真实实现。</summary>
-        sealed class WindowsPlatform : IPlatform
+        sealed class WindowsPlatform : IPlatform, ILegacyApproval
         {
             const int TaskTriggerLogon = 9;
             const int TaskActionExec = 0;
@@ -510,6 +608,7 @@ namespace Clover
                     info.Arguments = parsed.Arguments;
                     info.WorkingDirectory = parsed.WorkingDirectory;
                     info.PolicyValid = parsed.PolicyValid;
+                    info.DefinitionFingerprint = parsed.DefinitionFingerprint;
                     return info;
                 }
                 finally
@@ -589,6 +688,28 @@ namespace Clover
                 }
             }
 
+            public void SetTaskEnabled(TaskInfo expected, bool enabled)
+            {
+                object service = null, root = null, task = null;
+                try
+                {
+                    Connect(out service, out root); task = Call(root, "GetTask", TaskName);
+                    TaskInfo parsed = ParseTaskXml(Convert.ToString(Get(task, "Xml")));
+                    if (parsed.DefinitionFingerprint != expected.DefinitionFingerprint || Convert.ToBoolean(Get(task, "Enabled")) != expected.Enabled)
+                        throw new IOException("归位任务已被外部修改，请刷新核对。");
+                    Set(task, "Enabled", enabled);
+                }
+                finally { Release(ref task); Release(ref root); Release(ref service); }
+            }
+
+            public void SetLegacyEnabled(bool enabled)
+            {
+                WindowsStartupPlatform platform = new WindowsStartupPlatform();
+                StartupManager.Entry entry = platform.ReadOwnLegacy();
+                StartupManager.Result result = StartupManager.Change(platform, entry, enabled);
+                if (!result.Success) throw new IOException(result.Message);
+            }
+
             public void DeleteTask()
             {
                 object service = null;
@@ -609,6 +730,20 @@ namespace Clover
             public bool LegacyShortcutExists()
             {
                 return File.Exists(LegacyShortcutPath());
+            }
+
+            public bool LegacyEnabled()
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder", false))
+                {
+                    object value = key == null ? null : key.GetValue(LegacyShortcutName);
+                    if (value == null) return true;
+                    string token;
+                    StartupManager.State state = WindowsStartupPlatform.DecodeApproval(value, key.GetValueKind(LegacyShortcutName), out token);
+                    if (state == StartupManager.State.Unknown) throw new IOException("兼容自启系统状态格式未知，仅可核对。");
+                    return state == StartupManager.State.Enabled;
+                }
             }
 
             public void CreateLegacyShortcut(string executablePath, string workingDirectory)

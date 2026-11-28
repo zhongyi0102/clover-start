@@ -43,6 +43,11 @@ namespace Clover
     {
         public string Name;
         public string Path;
+        // Stable panel identity is separate from the actual executable/arguments.
+        public string LaunchExecutable, LaunchArguments, LaunchDirectory, EntryPurpose, EntryOwner, EntryFingerprint, EntryRevision, EntryIcon;
+        [ScriptIgnore] public List<string> AliasPaths = new List<string>();
+        [ScriptIgnore] public string DisplayQualifier = "", ReviewNotice = "";
+        [ScriptIgnore] public bool HasCompanionCandidate, PanelSuppressed;
         public string Category;
         public int Usage;
         public long LastUsed;
@@ -184,10 +189,23 @@ namespace Clover
                 List<RegistryScanner.Entry> reg = ReadRegistryFile(baseDir);
                 List<StoreAppScanner.Entry> store = ReadStoreFile(baseDir);
 
-                if ((reg != null && reg.Count > 0) || (store != null && store.Count > 0))
                 {
                     AppDedup.Stats ds = new AppDedup.Stats();
+                    Dictionary<RegistryScanner.Entry, string> conflictReasons = new Dictionary<RegistryScanner.Entry, string>();
+                    List<RegistryScanner.Entry> conflicts = LaunchEntries.ConflictedRegistrations(c.Apps, reg, baseDir, conflictReasons);
                     List<AppItem> merged = AppDedup.Merge(c.Apps, reg, store, ds);
+                    foreach (RegistryScanner.Entry conflict in conflicts)
+                    {
+                        // Defense in depth: a pending inventory record must still be
+                        // a real launchable entry, never a runtime or an empty path.
+                        if (!LaunchEntries.IsLaunchableRegistration(conflict)) continue;
+                        string reason;
+                        if (!conflictReasons.TryGetValue(conflict, out reason)) reason = "设置需核对";
+                        foreach (AppItem original in merged)
+                            if (AppDedup.MatchesRegistration(original, conflict))
+                                original.ReviewNotice = reason + "\n正式入口：" + original.Path + "\n安装登记：" + conflict.LaunchPath
+                                    + "\n保持正式入口现有设置；登记未另建磁贴，未改写两边配置。";
+                    }
                     c.Apps = merged;
                     Log.Info(ds.Report());
                 }
@@ -197,6 +215,9 @@ namespace Clover
                 // 去重失败时保留原始 c.Apps（不去重也比没有好）
                 Log.Hook(ex, "合并去重");
             }
+
+            LaunchEntries.Apply(c, baseDir);
+            PanelAppIdentity.Decorate(c.Apps, baseDir);
 
             foreach (string d in DefaultOrder) EnsureOrder(c, d);
 
@@ -216,7 +237,7 @@ namespace Clover
                 HiddenApps h = HiddenApps.Load(baseDir);
                 foreach (AppItem a in c.Apps)
                 {
-                    if (h.IsHidden(a.Path)) a.Hidden = true;
+                    if (h.IsHidden(a.Path) || a.AliasPaths.Exists(h.IsHidden)) a.Hidden = true;
                 }
             }
             catch { }
@@ -387,7 +408,6 @@ namespace Clover
 
                         if (c.ContainsPath(a.Path)) continue;
                         if (string.IsNullOrEmpty(a.Category)) a.Category = GuessCategory(a.Name);
-                        if (c.ContainsName(a.Name)) continue;
                         c.Apps.Add(a);
                     }
                 }
@@ -659,6 +679,8 @@ namespace Clover
             {
                 a.Usage = usage.GetCount(a.Path);
                 a.LastUsed = usage.GetLast(a.Path);
+                foreach (string alias in a.AliasPaths)
+                { a.Usage += usage.GetCount(alias); a.LastUsed = Math.Max(a.LastUsed, usage.GetLast(alias)); }
             }
         }
 

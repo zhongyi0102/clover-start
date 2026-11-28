@@ -100,6 +100,18 @@ namespace Clover
                     days.Add((nowTicks - tick) / TimeSpan.TicksPerDay);
             return days.Count;
         }
+        internal int GetRecentDays(IEnumerable<string> paths, long nowTicks)
+        {
+            HashSet<long> days = new HashSet<long>();
+            foreach (string path in new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase))
+            {
+                UsageEntry e;
+                if (!map.TryGetValue(path, out e)) continue;
+                foreach (long tick in e.RecentTicks)
+                    if (tick > nowTicks - RecentWindowTicks && tick <= nowTicks) days.Add((nowTicks - tick) / TimeSpan.TicksPerDay);
+            }
+            return days.Count;
+        }
 
         public void Remove(string appPath)
         {

@@ -61,7 +61,7 @@ namespace Clover
         {
             if (searchDebounce == null) return;
             searchDebounce.Stop();
-            if (searchDebounceGeneration == searchGeneration) RenderApps();
+            if (!panelClosed && IsVisible && searchDebounceGeneration == searchGeneration) RenderApps();
         }
 
 

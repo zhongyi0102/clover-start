@@ -21,10 +21,11 @@ namespace Clover
         internal SuggestedHideDialog(Window owner, List<AppHideSuggestion> candidates)
         {
             suggestions = candidates ?? new List<AppHideSuggestion>();
-            dlg = new Window { Title = AppBrand.Text("四叶草 · 建议隐藏"), Width = 600, Height = 620,
-                MinWidth = 460, MinHeight = 360, Owner = owner, ShowInTaskbar = false,
-                WindowStartupLocation = owner == null ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner,
-                Background = Ui.Bg, FontFamily = Ui.YaHei };
+            dlg = AppWindows.Create(AppWindowKind.Confirmation);
+            dlg.Title = AppBrand.Text("四叶草 · 建议隐藏"); dlg.Width = 600; dlg.Height = 620;
+            dlg.MinWidth = 460; dlg.MinHeight = 360; dlg.Owner = owner; dlg.ShowInTaskbar = false;
+            dlg.WindowStartupLocation = owner == null ? WindowStartupLocation.CenterScreen : WindowStartupLocation.CenterOwner;
+            dlg.Background = Ui.Bg; dlg.FontFamily = Ui.YaHei;
             Grid layout = new Grid { Margin = new Thickness(Ui.S.Xl, Ui.S.Lg, Ui.S.Xl, Ui.S.Lg) };
             layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             layout.RowDefinitions.Add(new RowDefinition());

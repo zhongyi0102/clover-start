@@ -70,7 +70,7 @@ namespace Clover
                 }
                 RefreshNavCountsInPlace();
                 if (searchBox != null && searchBox.Text.Trim().Length > 0)
-                { searchResults.Search(searchBox.Text.Trim()); renderedSig = ""; return; }
+                { if (IsVisible && !panelClosed) searchResults.Search(searchBox.Text.Trim()); renderedSig = ""; return; }
                 if (!TryRefreshCurrentTilesInPlace()) RenderApps();
             }
             catch (Exception ex)
@@ -132,6 +132,13 @@ namespace Clover
                         existing.Publisher = incoming.Publisher; existing.InstallDate = incoming.InstallDate;
                         existing.InstallLocation = incoming.InstallLocation; existing.Aumid = incoming.Aumid;
                         existing.Launchable = incoming.Launchable;
+                        existing.LaunchExecutable = incoming.LaunchExecutable; existing.LaunchArguments = incoming.LaunchArguments;
+                        existing.LaunchDirectory = incoming.LaunchDirectory; existing.EntryPurpose = incoming.EntryPurpose;
+                        existing.EntryOwner = incoming.EntryOwner; existing.EntryIcon = incoming.EntryIcon;
+                        existing.EntryFingerprint = incoming.EntryFingerprint; existing.EntryRevision = incoming.EntryRevision;
+                        existing.AliasPaths = incoming.AliasPaths;
+                        existing.DisplayQualifier = incoming.DisplayQualifier; existing.ReviewNotice = incoming.ReviewNotice;
+                        existing.HasCompanionCandidate = incoming.HasCompanionCandidate; existing.PanelSuppressed = incoming.PanelSuppressed;
                     }
                 }
                 for (int i = 0; i < next.Apps.Count; i++)
@@ -806,7 +813,7 @@ namespace Clover
             // 应用显示状态不应重建正在浏览的文件库 / 桌面收纳。
             if (IsDeskTab(current) || current == FilesCategory) { renderedSig = ""; return; }
             if (searchBox != null && searchBox.Text.Trim().Length > 0)
-            { if (searchResults != null) searchResults.Search(searchBox.Text.Trim()); renderedSig = ""; return; }
+            { if (IsVisible && !panelClosed && searchResults != null) searchResults.Search(searchBox.Text.Trim()); renderedSig = ""; return; }
             if (!TryRefreshCurrentTilesInPlace()) RenderApps();
         }
 
@@ -852,6 +859,9 @@ namespace Clover
             {
                 if (hiddenApps == null) hiddenApps = HiddenApps.Load(baseDir);
                 AppItem computer = FindAppByPath(appPath);
+                if (computer != null && computer.PanelSuppressed) return HideReason.Suggested("面板版本选择（文件仍保留）");
+                if (computer != null && !hiddenApps.IsHidden(appPath))
+                    foreach (string alias in computer.AliasPaths) if (hiddenApps.IsHidden(alias)) return hiddenApps.ReasonOf(alias);
                 if (computer != null && !computer.Hidden && computer.Role == AppRole.Computer)
                     return HideReason.Computer();
                 return hiddenApps.ReasonOf(appPath);
@@ -873,6 +883,8 @@ namespace Clover
                 if (hiddenApps == null) hiddenApps = HiddenApps.Load(baseDir);
 
                 if (!a.Hidden) return false;
+                bool restoredVersion = a.PanelSuppressed;
+                if (restoredVersion) PanelAppIdentity.ShowAll(baseDir, new List<AppItem> { a });
 
                 HideReason r = hiddenApps.ReasonOf(a.Path);
                 bool wasBatch = (r != null && r.RetainOnRestore);
@@ -880,13 +892,15 @@ namespace Clover
                 bool ok = wasBatch
                     ? hiddenApps.ShowWithException(a.Path)
                     : hiddenApps.Show(a.Path);
+                foreach (string alias in a.AliasPaths)
+                    if (hiddenApps.IsHidden(alias)) ok |= hiddenApps.ReasonOf(alias).RetainOnRestore ? hiddenApps.ShowWithException(alias) : hiddenApps.Show(alias);
 
                 a.Hidden = false;
 
                 Ui.Log("恢复隐藏项: " + a.Name + (wasBatch ? "（已加入保留例外）" : ""));
 
                 RefreshHiddenDisplay();
-                return ok;
+                return ok || restoredVersion;
             }
             catch (Exception ex)
             {
@@ -913,10 +927,14 @@ namespace Clover
                 }
 
                 if (catalog != null)
+                {
+                    List<AppItem> versions = catalog.Apps.FindAll(a => a.PanelSuppressed);
+                    if (versions.Count > 0) { PanelAppIdentity.ShowAll(baseDir, versions); n += versions.Count; }
                     foreach (AppItem a in catalog.Apps)
                     {
                         a.Hidden = false;
                     }
+                }
 
                 Ui.Log("恢复全部隐藏项: " + n + " 个（例外名单保留）");
                 RefreshHiddenDisplay();
@@ -1229,6 +1247,8 @@ namespace Clover
                 if (!idx.ContainsKey(order[i])) idx[order[i]] = i;
             }
             List<AppItem> sorted = new List<AppItem>(list);
+            foreach (AppItem app in sorted) if (!idx.ContainsKey(app.Path))
+                foreach (string alias in app.AliasPaths) if (idx.ContainsKey(alias)) { idx[app.Path] = idx[alias]; break; }
             List<AppItem> ordered = new List<AppItem>();
             foreach (AppItem a in System.Linq.Enumerable.OrderBy(sorted, x => idx.ContainsKey(x.Path) ? idx[x.Path] : int.MaxValue)) ordered.Add(a);
             list.Clear();

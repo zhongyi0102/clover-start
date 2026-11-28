@@ -12,8 +12,15 @@ namespace Clover
     /// </summary>
     static class Native
     {
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_NOREPEAT = 0x4000;
+
+        /// <summary>可选诊断出口；默认不写盘，由 UI 启动代码按需接到诊断日志。</summary>
+        public static Action<string> Diagnostic = delegate { };
 
         [DllImport("user32.dll")]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
@@ -124,14 +131,7 @@ namespace Clover
 
         static void Diag(string msg)
         {
-            try
-            {
-                string p = System.IO.Path.Combine(
-                    AppDomain.CurrentDomain.BaseDirectory, "dialog-chrome.log");
-                System.IO.File.AppendAllText(p,
-                    DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg
-                    + Environment.NewLine);
-            }
+            try { Diagnostic(msg); }
             catch { }
         }
 
@@ -238,6 +238,49 @@ namespace Clover
                     try { SetThreadDpiAwarenessContext(previous); } catch { }
                 }
             }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct WINDOWPLACEMENT
+        {
+            public int length, flags, showCmd;
+            public POINT minPosition, maxPosition;
+            public RECT normalPosition;
+        }
+        [DllImport("user32.dll")]
+        static extern bool GetWindowPlacement(IntPtr hwnd, ref WINDOWPLACEMENT placement);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        static extern int GetWindowLongForPlacement(IntPtr hwnd, int index);
+
+        public static RECT PlacementToScreen(RECT normal, RECT monitor, RECT work, bool toolWindow)
+        {
+            if (toolWindow) return normal;
+            int dx = work.Left - monitor.Left, dy = work.Top - monitor.Top;
+            return new RECT { Left = normal.Left + dx, Top = normal.Top + dy,
+                Right = normal.Right + dx, Bottom = normal.Bottom + dy };
+        }
+
+        // WINDOWPLACEMENT uses workspace coordinates except for tool windows.
+        // Read in physical coordinates; never multiply WPF RestoreBounds by another monitor's DPI.
+        public static bool GetRestoreRectPhysical(IntPtr hwnd, out RECT rect)
+        {
+            rect = new RECT();
+            IntPtr previous = IntPtr.Zero;
+            try
+            {
+                try { previous = SetThreadDpiAwarenessContext(DpiAwarenessPerMonitorV2); } catch { }
+                WINDOWPLACEMENT placement = new WINDOWPLACEMENT();
+                placement.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                if (!GetWindowPlacement(hwnd, ref placement)) return false;
+                RECT normal = placement.normalPosition;
+                MONITORINFO monitor;
+                if (!TryGetMonitorInfoForRect(normal, out monitor)) return false;
+                rect = PlacementToScreen(normal, monitor.rcMonitor, monitor.rcWork,
+                    (GetWindowLongForPlacement(hwnd, -20) & 0x80) != 0);
+                return rect.Right > rect.Left && rect.Bottom > rect.Top;
+            }
+            catch { return false; }
+            finally { if (previous != IntPtr.Zero) try { SetThreadDpiAwarenessContext(previous); } catch { } }
         }
 
         /// <summary>

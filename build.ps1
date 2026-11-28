@@ -78,6 +78,8 @@ $allRefNames = @('System', 'System.Core', 'PresentationFramework', 'Presentation
 
 $coreRefs = Resolve-Refs $coreRefNames
 $allRefs = Resolve-Refs $allRefNames
+. (Join-Path $root 'tools\ui-dependencies.ps1')
+$allRefs += $uiDependencyRefs
 
 $coreSources = @(Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })
 $uiSources = @(Get-ChildItem $uiDir -Filter *.cs | ForEach-Object { $_.FullName })
@@ -115,6 +117,7 @@ if (-not (Test-Path -LiteralPath $ico)) { & (Join-Path $root 'tools\make-brand-i
 # 资源名固定为 CloverStart.clover.png（命名空间 + 文件名）。
 $png = Join-Path $root 'res\clover.png'
 $resourceArgs = @()
+$resourceArgs += $uiDependencyResources
 $brandPng = Join-Path $root 'res\brand.png'
 if (Test-Path -LiteralPath $brandPng) { $resourceArgs += ('/resource:' + $brandPng + ',CloverStart.brand.png') }
 if (Test-Path $png) { $resourceArgs += ('/resource:' + $png + ',CloverStart.clover.png') }

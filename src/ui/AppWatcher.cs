@@ -166,13 +166,18 @@ namespace Clover
                 FileSystemWatcher w = new FileSystemWatcher();
                 w.Path = dir;
                 w.IncludeSubdirectories = recursive;
-                w.Filter = "*.lnk";
+                w.Filter = "*";
                 w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.CreationTime;
                 w.InternalBufferSize = 64 * 1024;
-                w.Created += delegate { OnChange(isStartMenu); };
-                w.Changed += delegate { OnChange(isStartMenu); };
-                w.Renamed += delegate { OnChange(isStartMenu); };
-                w.Deleted += delegate { OnChange(isStartMenu); };
+                FileSystemEventHandler changed = delegate(object sender, FileSystemEventArgs e)
+                { if (IsApplicationEntry(e.FullPath)) OnChange(isStartMenu); };
+                w.Created += changed;
+                w.Changed += changed;
+                w.Deleted += changed;
+                w.Renamed += delegate(object sender, RenamedEventArgs e)
+                {
+                    if (IsApplicationEntry(e.FullPath) || IsApplicationEntry(e.OldFullPath)) OnChange(isStartMenu);
+                };
                 // 缓冲区溢出（大量文件变化）时事件会丢失，必须主动兜底做一次全量扫描
                 w.Error += delegate(object s, ErrorEventArgs e)
                 {
@@ -186,6 +191,15 @@ namespace Clover
             {
                 ErrorLog.Warn("监听目录失败: " + dir + " -> " + ex.Message);
             }
+        }
+
+        internal static bool IsApplicationEntry(string path)
+        {
+            string ext = Path.GetExtension(path ?? "");
+            return ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".url", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".appref-ms", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrEmpty(ext); // Directory rename/delete can remove a whole subtree.
         }
 
         /// <summary>
@@ -436,7 +450,10 @@ namespace Clover
                         if (hidden.IsHidden(source)) hidden.Hide(target, hidden.ReasonOf(source));
                     }
                     Catalog check = Catalog.Load(baseDir);
-                    if (!check.ContainsPath(target)) return false;
+                    if (!check.Apps.Exists(app => (string.Equals(app.Path, target, StringComparison.OrdinalIgnoreCase)
+                        || app.AliasPaths.Exists(alias => string.Equals(alias, target, StringComparison.OrdinalIgnoreCase)))
+                        && DesktopContentRules.Fingerprint(target) == fingerprint
+                        && string.Equals(identity, DesktopContentRules.ApplicationIdentity(target), StringComparison.Ordinal))) return false;
                     CatalogPreloader.Invalidate();
                     if (panel != null) dispatcher.BeginInvoke(new Action(delegate { panel.RefreshCatalogQuiet(); }));
                     return true;

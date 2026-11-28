@@ -97,8 +97,8 @@ namespace Clover
             AppDedup.Stats st = new AppDedup.Stats();
             List<AppItem> result = AppDedup.Merge(start, reg, null, st);
 
-            Check(result.Count == 1, "名称+发布者相同合并为 1 条", "实际 " + result.Count);
-            Check(st.MergedByNamePublisher == 1, "统计: 按名称+发布者合并 1", "实际 " + st.MergedByNamePublisher);
+            Check(result.Count == 2, "名称和发布者相同但完整目标不同仍保留两条", "实际 " + result.Count);
+            Check(st.MergedByNamePublisher == 0, "有效目标不退回名称发布者合并", "实际 " + st.MergedByNamePublisher);
             Console.WriteLine();
         }
 
@@ -414,8 +414,8 @@ namespace Clover
             AppDedup.Stats st = new AppDedup.Stats();
             List<AppItem> result = AppDedup.Merge(start, reg, null, st);
 
-            Check(result.Count == 1, "三条证据一致时合并为 1 条", "实际 " + result.Count);
-            Check(st.MergedByNameOnly == 1, "统计: 名称兜底合并 1", "实际 " + st.MergedByNameOnly);
+            Check(result.Count == 2, "同名同EXE文件名但不同目录保留两条", "实际 " + result.Count);
+            Check(st.MergedByNameOnly == 0, "完整目标不同不按名称兜底", "实际 " + st.MergedByNameOnly);
             Console.WriteLine();
         }
 
@@ -602,6 +602,18 @@ namespace Clover
                     "★保留的是主快捷方式（名称=exe名）", result.Count > 0 ? result[0].Name : "(空)");
                 Check(st.SkippedSameSourceDuplicate == 1, "统计: 同源重复丢弃 1",
                     "实际 " + st.SkippedSameSourceDuplicate);
+                string profile = Path.Combine(dir, "Profile.lnk"), profileCase = Path.Combine(dir, "ProfileCase.lnk");
+                Check(TryCreateShortcut(profile, exe, "--profile Case") && TryCreateShortcut(profileCase, exe, "--profile case"),
+                    "创建同EXE不同参数夹具");
+                start.Add(Make("Profile", profile, AppPaths.SourceStartMenu));
+                start.Add(Make("ProfileCase", profileCase, AppPaths.SourceStartMenu));
+                result = AppDedup.Merge(start, null, null, new AppDedup.Stats());
+                Check(result.Count == 3 && result.Exists(a => a.Path == profile) && result.Exists(a => a.Path == profileCase),
+                    "主快捷方式不吞掉不同参数入口，参数大小写保持不同身份");
+                string before = ShortcutResolver.ResolveDedupKey(profile);
+                Check(TryCreateShortcut(profile, exe, "--profile UpdatedLongName"), "改写安装中的快捷方式");
+                File.SetLastWriteTimeUtc(profile, DateTime.UtcNow.AddSeconds(1));
+                Check(ShortcutResolver.ResolveDedupKey(profile) != before, "快捷方式改写后不复用旧缓存");
             }
             finally { CleanDir(dir); }
             Console.WriteLine();
@@ -658,7 +670,7 @@ namespace Clover
             try { if (Directory.Exists(d)) Directory.Delete(d, true); } catch { }
         }
 
-        static bool TryCreateShortcut(string lnkPath, string targetPath)
+        static bool TryCreateShortcut(string lnkPath, string targetPath, string arguments = "")
         {
             try
             {
@@ -671,6 +683,7 @@ namespace Clover
                 Type scType = sc.GetType();
                 scType.InvokeMember("TargetPath",
                     System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { targetPath });
+                scType.InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { arguments });
                 scType.InvokeMember("Save",
                     System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
                 return File.Exists(lnkPath);

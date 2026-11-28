@@ -4,6 +4,8 @@ using System.IO;
 using System.Windows;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
+using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace Clover
 {
@@ -38,7 +40,8 @@ namespace Clover
     ///   4. **损坏 / 缺字段 → 整体回退 CenterOwner**，不报错、不弹窗。
     ///   5. **写入失败静默** —— 只读目录、被占用都只记日志。
     ///   6. **保存时先读整个文件，只改自己那一项再写回** —— 三个窗口不互相覆盖。
-    ///   7. **DPI**：WPF 的 Left/Top/Width/Height 是设备无关单位，直接存取。
+        ///   7. **DPI**：旧 DIP 字段兼容保留；新物理像素字段用于跨屏校正，
+        ///      HWND 建立后用物理坐标定位，不把 WPF DIP 与屏幕像素直接比较。
     /// </summary>
     public static class WindowPos
     {
@@ -46,9 +49,6 @@ namespace Clover
         public const string Settings = "settings";
         public const string Organize = "organize";
         public const string Appearance = "appearance";
-
-        /// <summary>标题栏最少要有多少像素落在屏幕内，才算"还看得见"。</summary>
-        const double MinVisiblePx = 80;
 
         static string PathOf(string baseDir)
         {
@@ -124,13 +124,37 @@ namespace Clover
                 if (double.IsNaN(top) || double.IsInfinity(top)) return false;
 
                 // ---- 越界纠正 ----
-                ClampToVisible(left, top, width, height, out left, out top);
+                double scale = WindowScale(w);
+                double px = 0, py = 0, pw = 0, ph = 0;
+                bool physical = TryNum(d, "physicalLeft", out px) && TryNum(d, "physicalTop", out py)
+                    && TryNum(d, "physicalWidth", out pw) && TryNum(d, "physicalHeight", out ph);
+                double savedScale;
+                if (physical && TryNum(d, "pixelScale", out savedScale) && Finite(savedScale) && savedScale > 0)
+                {
+                    pw = pw / savedScale * scale;
+                    ph = ph / savedScale * scale;
+                }
+                if (!physical) { px = left * scale; py = top * scale; pw = width * scale; ph = height * scale; }
+                if (!Finite(px) || !Finite(py) || !Finite(pw) || !Finite(ph) || pw <= 0 || ph <= 0) return false;
+                Rect corrected = ClampPhysical(new Rect(px, py, Math.Max(pw, minW * scale), Math.Max(ph, minH * scale)));
+                left = corrected.Left / scale; top = corrected.Top / scale;
+                width = Math.Max(minW, corrected.Width / scale); height = Math.Max(minH, corrected.Height / scale);
 
                 // 先设尺寸再设位置（WPF 里顺序不影响，但这样布局更稳）
                 w.Width = width;
                 w.Height = height;
                 w.Left = left;
                 w.Top = top;
+
+                // Legacy DIP records remain readable. New records carry actual screen pixels;
+                // place them only after HWND creation, without changing process DPI awareness.
+                Action place = delegate
+                {
+                    IntPtr handle = new WindowInteropHelper(w).Handle;
+                    if (handle != IntPtr.Zero) PlacePhysical(w, corrected);
+                };
+                if (new WindowInteropHelper(w).Handle != IntPtr.Zero) place();
+                else w.SourceInitialized += delegate { place(); };
 
                 // ---- 最大化标记 ----
                 bool maximized = false;
@@ -170,8 +194,9 @@ namespace Clover
                 // 下次还原就是满屏。必须用 RestoreBounds。
                 Rect bounds;
                 bool maximized = (w.WindowState == WindowState.Maximized);
+                bool normal = w.WindowState == WindowState.Normal;
 
-                if (maximized)
+                if (!normal)
                 {
                     bounds = w.RestoreBounds;
                     // RestoreBounds 在从未还原过时可能是 Empty
@@ -199,6 +224,26 @@ namespace Clover
                 mine["width"] = Math.Round(bounds.Width, 1);
                 mine["height"] = Math.Round(bounds.Height, 1);
                 mine["maximized"] = maximized;
+                Native.RECT actual = new Native.RECT();
+                IntPtr handle = new WindowInteropHelper(w).Handle;
+                bool hasPhysical = handle != IntPtr.Zero && (normal
+                    ? Native.GetWindowRectPhysical(handle, out actual)
+                    : Native.GetRestoreRectPhysical(handle, out actual));
+                if (hasPhysical)
+                {
+                    mine["physicalLeft"] = actual.Left; mine["physicalTop"] = actual.Top;
+                    mine["physicalWidth"] = actual.Right - actual.Left; mine["physicalHeight"] = actual.Bottom - actual.Top;
+                    mine["pixelScale"] = (actual.Right - actual.Left) / bounds.Width;
+                }
+                else if (handle == IntPtr.Zero && normal)
+                {
+                    double scale = WindowScale(w);
+                    mine["physicalLeft"] = bounds.Left * scale; mine["physicalTop"] = bounds.Top * scale;
+                    mine["physicalWidth"] = bounds.Width * scale; mine["physicalHeight"] = bounds.Height * scale;
+                    mine["pixelScale"] = scale;
+                }
+                // If native placement cannot be read, save only legacy DIP fields.
+                // Fabricated physical coordinates would override the valid fallback next time.
 
                 all[key] = mine;
 
@@ -216,7 +261,7 @@ namespace Clover
         // ========== 越界纠正 ==========
 
         /// <summary>
-        /// 把窗口位置纠正到"标题栏至少有一部分在**任意一块**显示器的工作区内"。
+        /// 兼容旧 DIP 调用：统一转成物理像素，再依据最近显示器工作区纠正。
         ///
         /// ── 为什么不能用主屏判断 ──
         ///
@@ -225,101 +270,81 @@ namespace Clover
         ///
         /// ── 判断标准 ──
         ///
-        /// 取窗口顶部 30px 那条带（标题栏大致高度）作为"可抓取区域"，
-        /// 只要有 ≥80px 宽落在某块屏幕的工作区内就算可见。
-        /// 否则把窗口拉回**离它最近**的那块屏幕的左上角。
+        /// 尽量保持位置与尺寸，并保证标题栏和底部操作可达。
         /// </summary>
         public static void ClampToVisible(double left, double top, double width, double height,
             out double outLeft, out double outTop)
         {
-            outLeft = left;
-            outTop = top;
+            double scale = WindowScale(null);
+            Rect corrected = ClampPhysical(new Rect(left * scale, top * scale, width * scale, height * scale));
+            outLeft = corrected.Left / scale; outTop = corrected.Top / scale;
+        }
 
+        static bool Finite(double value) { return !double.IsNaN(value) && !double.IsInfinity(value); }
+        internal static Rect WorkAreaDip(Window w)
+        {
+            double scale = WindowScale(w);
+            IntPtr handle = w == null ? IntPtr.Zero : new WindowInteropHelper(w).Handle;
+            System.Drawing.Rectangle area = handle == IntPtr.Zero
+                ? Screen.PrimaryScreen.WorkingArea : Screen.FromHandle(handle).WorkingArea;
+            return new Rect(area.Left / scale, area.Top / scale, area.Width / scale, area.Height / scale);
+        }
+
+        static double WindowScale(Window w)
+        {
+            PresentationSource source = w == null ? null : PresentationSource.FromVisual(w);
+            if (source != null && source.CompositionTarget != null) return source.CompositionTarget.TransformToDevice.M11;
+            try { uint dpi = Native.GetDpiForSystem(); if (dpi > 0) return dpi / 96.0; } catch { }
+            return 1;
+        }
+
+        internal static Rect FitPhysical(Rect bounds, Rect work)
+        {
+            double width = Math.Min(bounds.Width, work.Width), height = Math.Min(bounds.Height, work.Height);
+            return new Rect(Math.Max(work.Left, Math.Min(bounds.Left, work.Right - width)),
+                Math.Max(work.Top, Math.Min(bounds.Top, work.Bottom - height)), width, height);
+        }
+
+        internal static Rect ClampPhysical(Rect bounds)
+        {
             try
             {
-                Screen[] screens = Screen.AllScreens;
-                if (screens == null || screens.Length == 0)
+                Native.RECT pixels = new Native.RECT { Left = checked((int)bounds.Left), Top = checked((int)bounds.Top),
+                    Right = checked((int)bounds.Right), Bottom = checked((int)bounds.Bottom) };
+                Native.MONITORINFO monitor;
+                if (Native.TryGetMonitorInfoForRect(pixels, out monitor))
                 {
-                    // 拿不到显示器信息 → 用 WPF 主屏兜底
-                    double sw = SystemParameters.PrimaryScreenWidth;
-                    double sh = SystemParameters.PrimaryScreenHeight;
-                    if (outLeft < -60) outLeft = 0;
-                    if (outTop < 0) outTop = 0;
-                    if (outLeft > sw - MinVisiblePx) outLeft = sw - MinVisiblePx;
-                    if (outTop > sh - MinVisiblePx) outTop = sh - MinVisiblePx;
-                    return;
+                    Native.RECT work = monitor.rcWork;
+                    return FitPhysical(bounds, new Rect(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top));
                 }
-
-                // ---- 标题栏可抓取区域 ----
-                double barLeft = left;
-                double barRight = left + Math.Max(width, MinVisiblePx);
-                double barTop = top;
-                double barBottom = top + 30;   // 标题栏大致高度
-
-                // ---- 是否落在某块屏幕内 ----
-                foreach (Screen s in screens)
-                {
-                    try
-                    {
-                        System.Drawing.Rectangle wa = s.WorkingArea;
-
-                        // 水平重叠宽度
-                        double ovLeft = Math.Max(barLeft, wa.Left);
-                        double ovRight = Math.Min(barRight, wa.Right);
-                        double ovW = ovRight - ovLeft;
-
-                        // 垂直是否与工作区有交集
-                        bool vHit = barBottom > wa.Top && barTop < wa.Bottom;
-
-                        if (ovW >= MinVisiblePx && vHit) return;   // 可见 → 不动
-                    }
-                    catch { }
-                }
-
-                // ---- 都不可见 → 拉回最近的那块屏幕 ----
-                Screen nearest = null;
-                double bestDist = double.MaxValue;
-
-                foreach (Screen s in screens)
-                {
-                    try
-                    {
-                        System.Drawing.Rectangle wa = s.WorkingArea;
-                        double cx = wa.Left + wa.Width / 2.0;
-                        double cy = wa.Top + wa.Height / 2.0;
-                        double dx = left - cx;
-                        double dy = top - cy;
-                        double dist = dx * dx + dy * dy;
-                        if (dist < bestDist) { bestDist = dist; nearest = s; }
-                    }
-                    catch { }
-                }
-
-                if (nearest == null) nearest = screens[0];
-
-                System.Drawing.Rectangle target = nearest.WorkingArea;
-
-                // 尽量保留相对位置，但保证完全落在工作区内
-                double nl = left;
-                double nt = top;
-
-                if (nl < target.Left) nl = target.Left + 20;
-                if (nt < target.Top) nt = target.Top + 20;
-                if (nl + width > target.Right) nl = target.Right - width - 20;
-                if (nt + height > target.Bottom) nt = target.Bottom - height - 20;
-
-                // 二次兜底：窗口比屏幕还大时贴左上
-                if (nl < target.Left) nl = target.Left;
-                if (nt < target.Top) nt = target.Top;
-
-                outLeft = nl;
-                outTop = nt;
-
-                try { Log.Info("窗口位置越界，已拉回屏幕: " + target.ToString()); } catch { }
             }
-            catch (Exception ex)
+            catch { }
+            return bounds;
+        }
+
+        static void PlacePhysical(Window w, Rect pixels)
+        {
+            Native.SetWindowPosPhysical(new WindowInteropHelper(w).Handle, IntPtr.Zero,
+                (int)Math.Round(pixels.Left), (int)Math.Round(pixels.Top),
+                (int)Math.Round(pixels.Width), (int)Math.Round(pixels.Height), Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        }
+
+        internal static void EnsureVisible(Window w)
+        {
+            if (w == null || w.WindowState != WindowState.Normal) return;
+            Native.RECT pixels;
+            IntPtr handle = new WindowInteropHelper(w).Handle;
+            if (handle != IntPtr.Zero && Native.GetWindowRectPhysical(handle, out pixels))
             {
-                try { Log.Warn("纠正窗口位置失败: " + ex.Message); } catch { }
+                Rect before = new Rect(pixels.Left, pixels.Top, pixels.Right - pixels.Left, pixels.Bottom - pixels.Top);
+                Rect after = ClampPhysical(before);
+                if (before != after) PlacePhysical(w, after);
+            }
+            else
+            {
+                double scale = WindowScale(w);
+                Rect after = ClampPhysical(new Rect(w.Left * scale, w.Top * scale, w.Width * scale, w.Height * scale));
+                w.Left = after.Left / scale; w.Top = after.Top / scale;
             }
         }
 
@@ -371,6 +396,21 @@ namespace Clover
 
             try
             {
+                w.Loaded += delegate { EnsureVisible(w); };
+                w.StateChanged += delegate { EnsureVisible(w); };
+                w.SourceInitialized += delegate
+                {
+                    HwndSource source = HwndSource.FromHwnd(new WindowInteropHelper(w).Handle);
+                    if (source == null) return;
+                    HwndSourceHook hook = delegate(IntPtr hwnd, int message, IntPtr wp, IntPtr lp, ref bool handled)
+                    {
+                        if (message == 0x007E || message == 0x02E0 || message == 0x001A)
+                            w.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate { if (w.IsVisible) EnsureVisible(w); }));
+                        return IntPtr.Zero;
+                    };
+                    source.AddHook(hook);
+                    w.Closed += delegate { source.RemoveHook(hook); };
+                };
                 w.Closing += delegate
                 {
                     try { Save(baseDir, key, w); }

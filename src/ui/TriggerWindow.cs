@@ -1,7 +1,9 @@
 using System;
+using System.Threading.Tasks;
 using System.IO;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Automation;
@@ -26,11 +28,16 @@ namespace Clover
         DispatcherTimer desktopDragReveal;
         string baseDir;
         string exePath;
+        readonly Func<Autostart.State> readStartup;
+        readonly Func<bool, Task<Autostart.Result>> writeStartup;
+        StartupRefreshBinding activeStartupMenu;
         Button root;
         Border panelIndicator;
         IntPtr hwnd;
         HwndSource hwndSource;
         bool shellHookRegistered;
+        bool hotkeyRegistered;
+        int hotkeyErrorCode;
         double lastLeft = double.NaN;
         double lastTop = double.NaN;
         bool hideTaskbar;
@@ -53,10 +60,18 @@ namespace Clover
         internal const int LayoutProbeRetryLimit = 2;
 
         public TriggerWindow(string baseDir, Settings settings)
+            : this(baseDir, settings, null, null) { }
+
+        internal TriggerWindow(string baseDir, Settings settings, Func<Autostart.State> readStartup,
+            Func<bool, Task<Autostart.Result>> writeStartup)
         {
+            AppWindows.Register(this, AppWindowKind.Overlay);
             this.baseDir = baseDir;
             this.settings = settings ?? Settings.Load(baseDir);
             this.exePath = Autostart.ExecutablePath(baseDir);
+            this.readStartup = readStartup ?? delegate { return Autostart.Inspect(exePath); };
+            this.writeStartup = writeStartup ?? delegate(bool enabled)
+            { return StartupManager.RunSta(delegate { return enabled ? Autostart.Enable(exePath) : Autostart.Disable(); }); };
             this.settingsPath = Path.Combine(baseDir, "config", "settings.json");
             // 功能被关掉时强制视为“不隐藏”，避免配置文件里留着旧的 true 却无法取消。
             // 用 EffectiveHideTaskbar：安全模式下自动为 false。
@@ -151,7 +166,7 @@ namespace Clover
             Closed += delegate
             {
                 desktopDragReveal.Stop();
-                if (hwnd != IntPtr.Zero) Native.UnregisterHotKey(hwnd, 1);
+                if (hwnd != IntPtr.Zero && hotkeyRegistered) Native.UnregisterHotKey(hwnd, 1);
                 TaskbarGeometry.LayoutChanged -= OnTaskbarLayoutChanged;
             };
 
@@ -217,6 +232,19 @@ namespace Clover
         public StartButtonWindow StartButton { get { return startWin; } }
 
         public bool HideTaskbar { get { return hideTaskbar; } }
+
+        public bool HotkeyRegistered { get { return hotkeyRegistered; } }
+        public int HotkeyErrorCode { get { return hotkeyErrorCode; } }
+        public string HotkeyStatus { get { return FormatHotkeyStatus(hotkeyRegistered, hotkeyErrorCode); } }
+
+        internal static string FormatHotkeyStatus(bool registered, int errorCode)
+        {
+            if (registered) return "Ctrl + Alt + 空格 · 已注册";
+            if (errorCode == 1409)
+                return "Ctrl + Alt + 空格 · 不可用（已被其他程序占用，错误 1409）";
+            if (errorCode == 0) return "Ctrl + Alt + 空格 · 尚未注册";
+            return "Ctrl + Alt + 空格 · 注册失败（错误 " + errorCode + "）";
+        }
 
         StartButtonWindow EnsureStartButton()
         {
@@ -329,7 +357,12 @@ namespace Clover
             ApplyPhysicalRect(TaskbarGeometry.CloverRectPx());
             hwndSource = HwndSource.FromHwnd(hwnd);
             if (hwndSource != null) hwndSource.AddHook(OnHook);
-            Native.RegisterHotKey(hwnd, 1, 0x0002 | 0x0001, 0x20);
+            hotkeyRegistered = Native.RegisterHotKey(hwnd, 1,
+                Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x20);
+            hotkeyErrorCode = hotkeyRegistered ? 0 : Marshal.GetLastWin32Error();
+            if (!hotkeyRegistered)
+                ErrorLog.Warn("全局快捷键 Ctrl+Alt+空格 注册失败，错误 " + hotkeyErrorCode
+                    + "；任务栏按钮仍可正常使用。");
 
             // 注册 explorer 重启广播消息（任务栏重建后重新应用隐藏状态）
             try { taskbarCreatedMsg = Native.RegisterWindowMessage("TaskbarCreated"); }
@@ -677,8 +710,26 @@ namespace Clover
             MenuItem auto = new MenuItem();
             auto.Header = "开机自启";
             auto.IsCheckable = true;
-            auto.IsChecked = Autostart.Inspect(exePath).Enabled;
-            auto.Click += delegate { ToggleAutostart(); };
+            auto.IsEnabled = false;
+            auto.ToolTip = "正在读取 Windows 启动状态…";
+            StartupRefreshBinding menuRefresh = new StartupRefreshBinding(this, async delegate
+            {
+                Autostart.State state = await StartupManager.RunSta(readStartup);
+                if (!cm.IsOpen) return;
+                auto.IsChecked = state.Enabled;
+                auto.IsEnabled = state.Known && !autostartBusy;
+                auto.ToolTip = state.Known ? "只控制归位自身 · " + state.Mode + "\n" + state.ConfigurationIssue
+                    : "状态未知：" + state.Error;
+            }, delegate { return autostartBusy; });
+            if (activeStartupMenu != null) activeStartupMenu.Dispose();
+            activeStartupMenu = menuRefresh;
+            auto.Click += async delegate
+            {
+                bool enabled = auto.IsChecked;
+                auto.IsEnabled = false;
+                await SetAutostartPublicAsync(enabled);
+                menuRefresh.Request();
+            };
             cm.Items.Add(auto);
 
             cm.Items.Add(new Separator());
@@ -721,8 +772,14 @@ namespace Clover
 
             cm.Placement = PlacementMode.Bottom;
             cm.PlacementTarget = root;
-            cm.Closed += delegate { if (root.IsVisible) root.Focus(); };
+            cm.Closed += delegate
+            {
+                menuRefresh.Dispose();
+                if (ReferenceEquals(activeStartupMenu, menuRefresh)) activeStartupMenu = null;
+                if (root.IsVisible) root.Focus();
+            };
             cm.IsOpen = true;
+            menuRefresh.Request();
 
             // 供 MenuStructureTest 反射读取（生产代码不用它）
             lastMenu = cm;
@@ -730,13 +787,27 @@ namespace Clover
 
         // ========== 供 SettingsWindow 调用的公开入口 ==========
         //
-        // 设置窗口和右键菜单共用同一批开关，状态必须实时同步。
+        // 设置窗口和右键菜单共用同一批开关，修改后重新读取系统状态。
         // 把底层逻辑集中在这里，两边都调同一份实现，避免两处各写一遍。
 
-        /// <summary>切换开机自启（供设置窗口调用）。</summary>
-        public Autostart.Result ToggleAutostartPublic()
+        bool autostartBusy;
+        public async Task<Autostart.Result> SetAutostartPublicAsync(bool enabled)
         {
-            return ToggleAutostart();
+            if (autostartBusy) return new Autostart.Result { Message = "正在修改启动状态，请等待。" };
+            autostartBusy = true;
+            try
+            {
+                Autostart.Result result = await writeStartup(enabled);
+                if (!result.Success) MessageBox.Show(result.Message, "归位 · 开机自启", MessageBoxButton.OK, MessageBoxImage.Warning);
+                else ErrorLog.Log(result.Message);
+                return result;
+            }
+            finally
+            {
+                autostartBusy = false;
+                // 修改可能来自设置窗口；仍打开的托盘菜单也要排空忙碌期间的补读。
+                if (activeStartupMenu != null) activeStartupMenu.Request();
+            }
         }
 
         /// <summary>设置「隐藏系统任务栏」（供设置窗口调用）。</summary>
@@ -1124,43 +1195,5 @@ namespace Clover
             // （Windows 自己的任务栏悬停高亮也是浅色浮层）。
         }
 
-        Autostart.Result ToggleAutostart()
-        {
-            try
-            {
-                Autostart.State state = Autostart.Inspect(exePath);
-                Autostart.Result result = state.Enabled
-                    ? Autostart.Disable()
-                    : Autostart.Enable(exePath);
-
-                if (!result.Success)
-                {
-                    MessageBox.Show(result.Message, AppBrand.Text("四叶草 · 开机自启"),
-                        MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-                else if (result.UsingLegacyFallback)
-                {
-                    ErrorLog.Warn(result.Message);
-                    MessageBox.Show(result.Message,
-                        AppBrand.Text("四叶草 · 已启用兼容自启"),
-                        MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                else
-                {
-                    ErrorLog.Log(result.Message);
-                }
-                return result;
-            }
-            catch (Exception ex)
-            {
-                Autostart.Result failed = new Autostart.Result
-                {
-                    Success = false,
-                    Message = "设置开机自启失败：" + ex.Message
-                };
-                MessageBox.Show(failed.Message, AppBrand.Text("四叶草 · 开机自启"));
-                return failed;
-            }
-        }
     }
 }

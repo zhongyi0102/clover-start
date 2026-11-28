@@ -556,7 +556,11 @@ namespace Clover
         {
             DesktopOrganizeExecution result = new DesktopOrganizeExecution();
             if (planItems == null) return result;
-
+            FileOperationLifetime.Scope scope = null;
+            try { scope = FileOperationLifetime.Enter("智能整理"); }
+            catch (Exception) { /* Each selected item below gets a stopped result. */ }
+            try
+            {
             foreach (DesktopOrganizePlanItem item in planItems)
             {
                 if (item == null || !item.Selected || !item.Executable) continue;
@@ -567,6 +571,7 @@ namespace Clover
 
                 try
                 {
+                    if (scope == null || FileOperationLifetime.CancellationRequested) throw new OperationCanceledException("处理已停止或状态无法保存，保留原处");
                     string changedReason;
                     if (!SnapshotStillMatches(item, out changedReason))
                     {
@@ -608,6 +613,8 @@ namespace Clover
                     result.Failed++;
                 }
             }
+            }
+            finally { if (scope != null) { if (result.Failed > 0) scope.Fail(); scope.Dispose(); } }
             return result;
         }
 

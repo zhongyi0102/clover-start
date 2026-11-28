@@ -24,7 +24,7 @@ namespace Clover
         {
             try
             {
-                if (DeskTransferPending) return;
+                if (DeskTransferPending || DeskStorageReadOnly) return;
                 ContextMenu cm = new ContextMenu();
                 MenuItem rename = new MenuItem();
                 rename.Header = "重命名…";
@@ -32,7 +32,7 @@ namespace Clover
                 {
                     try
                     {
-                        if (DeskTransferPending) return;
+                        if (DeskTransferPending || DeskStorageReadOnly) return;
                         string nn = TextPromptDialog.Ask(this, "重命名标签", "新名字（最多 12 字）", name);
                         if (nn == null) return;
                         string err = customTabs.Rename(name, nn);
@@ -76,7 +76,7 @@ namespace Clover
         {
             try
             {
-                if (DeskTransferPending) return;
+                if (DeskTransferPending || DeskStorageReadOnly) return;
                 if (customTabs == null) return;
                 EnsureVirtualDesks();
                 string dir = virtualDesks == null ? null : virtualDesks.FolderOf(name);
@@ -168,6 +168,7 @@ namespace Clover
         /// </summary>
         void MigrateLegacyVirtualDesktop()
         {
+            if (DeskStorageReadOnly) return;
             try
             {
                 if (customTabs == null || virtualDesks == null) return;
@@ -318,10 +319,13 @@ namespace Clover
 
                 // 这些步骤过去在 PanelWindow 构造函数里执行，会在用户从未使用
                 // 桌面收纳时也访问磁盘。现在统一随 VirtualDesks 首次需求执行。
-                MigrateLegacyVirtualDesktop();
-                legacyDeskMigrationChecked = true;
-                virtualDesks.EnsureDesk(VirtualDesktopCategory);
-                virtualDesks.Save();
+                if (!virtualDesks.IsReadOnly)
+                {
+                    MigrateLegacyVirtualDesktop();
+                    legacyDeskMigrationChecked = true;
+                    virtualDesks.EnsureDesk(VirtualDesktopCategory);
+                    virtualDesks.Save();
+                }
 
                 // 上次停在旧别名，而别名已成功迁移时，当前页也跟着切到新名称。
                 if (IsLegacyDesktopName(current)
@@ -440,11 +444,12 @@ namespace Clover
         ///   ""   = 成功
         ///   其他 = 失败原因（原样给用户看）
         /// </summary>
-        public string ChangeDeskRoot(Window owner, string newRoot)
+        public async System.Threading.Tasks.Task<string> ChangeDeskRoot(Window owner, string newRoot)
         {
             try
             {
                 if (DeskTransferPending) return "正在搬运内容，请完成后再更改目录。";
+                if (DeskStorageReadOnly) return "目录迁移待核对，当前只读；请先核对 config\\desk-migration.json 中的新旧位置。";
                 EnsureVirtualDesks();
                 if (virtualDesks == null) return "存放目录还没初始化，稍后再试。";
 
@@ -454,12 +459,22 @@ namespace Clover
                 if (!check.Ok) return check.Message;
 
                 List<string> names = DeskNamesSnapshot();
-                DeskRootChange.Plan plan = DeskRootChange.Inspect(oldRoot, names);
-
-                DeskRootDialog.Choice choice = DeskRootDialog.Ask(owner, oldRoot, check.Full, plan);
-                if (choice == DeskRootDialog.Choice.Cancel) return null;
-
-                return ApplyDeskRootChange(oldRoot, check.Full, names, plan, choice);
+                DeskTransferPending = true;
+                virtualDesks.WriteSuspended = true;
+                settings.DesktopOperationsSuspended = true;
+                UpdateDeskSelectionActions();
+                SetDeskNotice("正在盘点目录…请勿重复操作");
+                try
+                {
+                    DeskRootChange.Plan plan = await FileOperationLifetime.RunStaAsync("盘点收纳目录", () => DeskRootChange.Inspect(oldRoot, names));
+                    if (panelClosed || ErrorLog.ShuttingDown || (owner != null && !owner.IsVisible)) return null;
+                    DeskRootDialog.Choice choice = DeskRootDialog.Ask(owner, oldRoot, check.Full, plan);
+                    if (choice == DeskRootDialog.Choice.Cancel) return null;
+                    virtualDesks.WriteSuspended = false;
+                    DeskTransferPending = false;
+                    return await ApplyDeskRootChangeAsync(oldRoot, check.Full, names, plan, choice);
+                }
+                finally { settings.DesktopOperationsSuspended = false; virtualDesks.WriteSuspended = false; DeskTransferPending = false; if (!panelClosed && !ErrorLog.ShuttingDown) UpdateDeskSelectionActions(); }
             }
             catch (Exception ex)
             {
@@ -477,19 +492,65 @@ namespace Clover
         internal string ApplyDeskRootChange(string oldRoot, string newRoot,
             List<string> names, DeskRootChange.Plan plan, DeskRootDialog.Choice choice)
         {
+            if (DeskTransferPending) return "正在搬运内容，请完成后再更改目录。";
+            if (names == null) names = DeskNamesSnapshot();
+            string result = ExecuteDeskRootChange(virtualDesks, oldRoot, newRoot, names, plan, choice);
+            RefreshDeskRootView();
+            return result;
+        }
+
+        internal async System.Threading.Tasks.Task<string> ApplyDeskRootChangeAsync(string oldRoot, string newRoot,
+            List<string> names, DeskRootChange.Plan plan, DeskRootDialog.Choice choice)
+        {
+            if (DeskTransferPending || panelClosed || ErrorLog.ShuttingDown) return "正在搬运或已停止，请勿重复操作";
+            if (DeskStorageReadOnly) return "目录迁移待核对，当前只读";
+            if (choice == DeskRootDialog.Choice.Cancel) return null;
+            VirtualDesks snapshot = virtualDesks.Snapshot();
+            DeskTransferPending = true;
+            virtualDesks.WriteSuspended = true;
+            settings.DesktopOperationsSuspended = true;
+            UpdateDeskSelectionActions();
+            SetDeskNotice("正在迁移目录…正在核对内容，请勿重复操作");
             try
             {
-                if (DeskTransferPending) return "正在搬运内容，请完成后再更改目录。";
-                if (virtualDesks == null) return "存放目录还没初始化，稍后再试。";
+                string result = await FileOperationLifetime.RunStaAsync("更改收纳根目录", () => ExecuteDeskRootChange(snapshot, oldRoot, newRoot, names, plan, choice));
+                if (!panelClosed && !ErrorLog.ShuttingDown)
+                {
+                    virtualDesks.Root = snapshot.Root;
+                    virtualDesks.Desks = snapshot.Desks;
+                    RefreshDeskRootView();
+                    SetDeskNotice(result == "" ? "存放目录已更新" : result);
+                }
+                return result;
+            }
+            finally { settings.DesktopOperationsSuspended = false; virtualDesks.WriteSuspended = false; DeskTransferPending = false; if (!panelClosed && !ErrorLog.ShuttingDown) UpdateDeskSelectionActions(); }
+        }
+
+        void RefreshDeskRootView()
+        {
+            if (panelClosed || ErrorLog.ShuttingDown) return;
+            try { if (IsDeskTab(current)) { if (deskView != null) deskView.Load(current); RebuildDeskToolRow(); } } catch { }
+        }
+
+        string ExecuteDeskRootChange(VirtualDesks storage, string oldRoot, string newRoot,
+            List<string> names, DeskRootChange.Plan plan, DeskRootDialog.Choice choice)
+        {
+            FileOperationLifetime.Scope operation = null;
+            try
+            {
+                if (storage == null) return "存放目录还没初始化，稍后再试。";
+                if (storage.IsReadOnly) return "目录迁移待核对，当前只读；请先核对新旧位置。";
                 if (choice == DeskRootDialog.Choice.Cancel) return null;
+                operation = FileOperationLifetime.Enter("更改收纳根目录 " + oldRoot + " → " + newRoot);
                 if (plan == null) plan = new DeskRootChange.Plan();
-                if (names == null) names = DeskNamesSnapshot();
+                if (names == null) names = new List<string>();
 
                 if (choice == DeskRootDialog.Choice.Migrate)
                 {
-                    DeskRootChange.Result r = DeskRootChange.Migrate(oldRoot, newRoot, plan.Desks);
+                    DeskRootChange.Result r = DeskRootChange.Migrate(oldRoot, newRoot, plan.Desks, baseDir);
                     if (!r.AllOk)
                     {
+                        operation.Fail();
                         string msg = "迁移没有完成，存放目录保持不变。";
                         for (int i = 0; i < r.Failed.Count && i < 6; i++)
                         {
@@ -503,26 +564,21 @@ namespace Clover
                 }
 
                 // 到这里才动 root：前面任何一步失败都不会留下「半搬」状态
-                virtualDesks.Root = newRoot;
-                virtualDesks.Save();
+                storage.Root = newRoot;
+                if (!(choice == DeskRootDialog.Choice.Migrate ? storage.SaveMigrationCommit() : storage.SaveChecked(true)))
+                {
+                    storage.Root = oldRoot;
+                    operation.Fail();
+                    return "新根目录保存失败；迁移记录保留，启动时会核对恢复。请核对新旧位置。";
+                }
+                if (choice == DeskRootDialog.Choice.Migrate) DeskMigrationJournal.Complete(baseDir, newRoot);
 
                 // 新目录下补齐每个桌面的文件夹（迁移时已存在，只改指针时是新建）
                 foreach (string n in names)
                 {
-                    try { virtualDesks.EnsureDesk(n); } catch { }
+                    try { storage.EnsureDesk(n); } catch { }
                 }
-                virtualDesks.Save();
-
-                // 界面刷新：当前若停在某个桌面页，重载图标
-                try
-                {
-                    if (IsDeskTab(current))
-                    {
-                        if (deskView != null) deskView.Load(current);
-                        RebuildDeskToolRow();
-                    }
-                }
-                catch { }
+                if (!storage.SaveChecked(true)) { operation.Fail(); return "根目录已更新，但桌面记录保存失败；请核对配置。"; }
 
                 try
                 {
@@ -537,9 +593,11 @@ namespace Clover
             }
             catch (Exception ex)
             {
-                Ui.LogError(ex, "执行桌面存放目录切换");
+                if (operation != null) operation.Fail();
+                Log.Warn("执行桌面存放目录切换：" + ex.Message);
                 return "切换失败：" + ex.Message;
             }
+            finally { if (operation != null) operation.Dispose(); }
         }
 
 
@@ -621,7 +679,7 @@ namespace Clover
                     if (string.IsNullOrEmpty(kv.Key)) continue;
                     string path = virtualDesks.FolderOf(kv.Key);
                     if (string.IsNullOrEmpty(path)) continue;
-                    try { if (!Directory.Exists(path)) Directory.CreateDirectory(path); }
+                    try { if (!Directory.Exists(path)) { if (virtualDesks.IsReadOnly || DeskTransferPending) continue; Directory.CreateDirectory(path); } }
                     catch { continue; }
                     result[kv.Key] = path;
                 }
@@ -637,7 +695,7 @@ namespace Clover
             {
                 DesktopOrganizeRulesDialog dialog = new DesktopOrganizeRulesDialog(
                     this, baseDir, OrganizeDeskTargets());
-                dialog.ShowDialog();
+                dialog.Show();
             }
             catch (Exception ex) { Ui.LogError(ex, "管理智能整理规则"); }
         }
@@ -645,6 +703,7 @@ namespace Clover
 
         void SmartOrganizeDesktop()
         {
+            if (DeskTransferPending || DeskStorageReadOnly) { SetDeskNotice("收纳正在搬运或迁移待核对，当前不能整理"); return; }
             try
             {
                 DesktopOrganizeRules rules = DesktopOrganizeRules.Load(baseDir);
@@ -818,7 +877,7 @@ namespace Clover
         {
             try
             {
-                if (DeskTransferPending) return;
+                if (DeskTransferPending || DeskStorageReadOnly) { SetDeskNotice("收纳正在搬运或迁移待核对，当前不能收纳"); return; }
                 string dest = CurrentDeskFolder();
                 if (string.IsNullOrEmpty(dest))
                 {
@@ -868,7 +927,7 @@ namespace Clover
         {
             try
             {
-                Window dlg = new Window();
+                Window dlg = AppWindows.Create(AppWindowKind.Confirmation);
                 dlg.Title = "收纳桌面";
                 dlg.Width = 520;
                 dlg.Height = 460;
@@ -955,7 +1014,7 @@ namespace Clover
                 root.Children.Add(btns);
 
                 dlg.Content = root;
-                dlg.ShowDialog();
+                DialogChrome.Attach(dlg); dlg.ShowDialog();
                 return ok ? checks.FindAll(check => check.IsChecked == true).ConvertAll(check => (string)check.Tag) : null;
             }
             catch (Exception ex)
@@ -969,6 +1028,7 @@ namespace Clover
         /// <summary>放回桌面默认只操作所选；全部必须走单独入口并确认。</summary>
         Button deskBackButton;
         internal bool DeskTransferPending;
+        internal bool DeskStorageReadOnly { get { return DeskMigrationJournal.IsPending(baseDir); } }
         public void ShowDesktopForDrag()
         {
             ShowPanel();
@@ -983,7 +1043,7 @@ namespace Clover
         {
             if (deskBackButton == null) return;
             int count = deskView == null ? 0 : deskView.SelectedPaths().Count;
-            deskBackButton.IsEnabled = !DeskTransferPending && count > 0;
+            deskBackButton.IsEnabled = !DeskTransferPending && !DeskStorageReadOnly && count > 0;
             string label = count == 0 ? "放回桌面" : "放回桌面（" + count + "）";
             TextBlock text = deskBackButton.Content as TextBlock;
             if (text != null) text.Text = label;
@@ -1081,29 +1141,21 @@ namespace Clover
             catch (Exception ex) { Ui.LogError(ex, "刷新桌面"); }
         }
 
-        void RunDeskTransfer<T>(string action, Func<T> work, Action<T> completed)
+        async void RunDeskTransfer<T>(string action, Func<T> work, Action<T> completed)
         {
-            if (DeskTransferPending) return;
+            if (DeskTransferPending || panelClosed || ErrorLog.ShuttingDown) return;
+            if (DeskStorageReadOnly) { SetDeskNotice("目录迁移待核对，当前只读；请先核对新旧位置"); return; }
             DeskTransferPending = true;
             UpdateDeskSelectionActions();
             SetDeskNotice(action + "中…正在核对内容，请勿重复操作");
-            System.Threading.Thread worker = new System.Threading.Thread(delegate()
+            try
             {
-                T result = default(T);
-                Exception error = null;
-                try { result = work(); } catch (Exception ex) { error = ex; }
-                Dispatcher.BeginInvoke(new Action(delegate
-                {
-                    DeskTransferPending = false;
-                    UpdateDeskSelectionActions();
-                    if (panelClosed) return;
-                    if (error != null) { Ui.LogError(error, action); SetDeskNotice(action + "失败：" + error.Message); return; }
-                    if (!panelClosed && completed != null) completed(result);
-                }));
-            });
-            worker.IsBackground = true;
-            worker.SetApartmentState(System.Threading.ApartmentState.STA);
-            worker.Start();
+                T result = await FileOperationLifetime.RunStaAsync(action, work);
+                if (!panelClosed && !ErrorLog.ShuttingDown && completed != null) completed(result);
+            }
+            catch (OperationCanceledException) { if (!panelClosed && !ErrorLog.ShuttingDown) SetDeskNotice(action + "已停止，未处理项目留在原处"); }
+            catch (Exception ex) { Ui.LogError(ex, action); if (!panelClosed && !ErrorLog.ShuttingDown) SetDeskNotice(action + "失败：" + ex.Message); }
+            finally { DeskTransferPending = false; if (!panelClosed && !ErrorLog.ShuttingDown) UpdateDeskSelectionActions(); }
         }
 
 
@@ -1158,6 +1210,8 @@ namespace Clover
                 UpdateDeskFooter();
 
                 RebuildDeskToolRow();
+
+                if (DeskStorageReadOnly) SetDeskNotice("目录迁移待核对，当前只读；请核对 config\\desk-migration.json 中的新旧位置");
 
                 // ScrollViewer 会沿用上一个页面的偏移。桌面页若没有自己的记录，
                 // 必须明确回到顶部，否则从长应用列表切来时顶部工具行会被滚出视口。
@@ -1279,6 +1333,17 @@ namespace Clover
                     if (!string.IsNullOrWhiteSpace(p)) paths.Add(p);
                 }
                 if (paths.Count == 0) return;
+                List<RecycleReceipt> receipts = new List<RecycleReceipt>();
+                foreach (Dictionary<string, object> record in removed) receipts.Add(RecycleReceipt.FromRecord(record));
+                Action restore = delegate
+                {
+                    UndoBar.RestoreReceiptsAsync(receipts, Dispatcher, delegate(RecycleRestore.Result result)
+                    {
+                        if (result.Failed + result.Unconfirmed > 0 && IsVisible)
+                            MessageBox.Show(this, result.Message, AppBrand.Text("四叶草 · 恢复"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                        if (deskView != null && IsVisible && IsDeskTab(current)) deskView.Load(current);
+                    });
+                };
 
                 if (removed.Count == 1)
                 {
@@ -1296,7 +1361,7 @@ namespace Clover
                             if (watcher != null && watcher.DesktopCleaner != null)
                                 watcher.DesktopCleaner.GrantExemption(onePath);
 
-                            UndoBar.RestoreFromRecycleBin(new List<string> { onePath });
+                            restore();
                         }
                         catch (Exception ex) { Ui.LogError(ex, "撤销桌面移除"); }
                     };
@@ -1308,13 +1373,16 @@ namespace Clover
                         {
                             if (settings != null)
                             {
+                                lock (settings)
+                                {
                                 DesktopKeep.Add(settings.DesktopKeepTargets, onePath);
-                                settings.Save();
+                                if (!settings.SaveChecked("desktopKeepTargets")) throw new IOException("保留例外未能保存，未还原");
+                                }
                             }
                             if (watcher != null && watcher.DesktopCleaner != null)
                                 watcher.DesktopCleaner.GrantExemption(onePath);
 
-                            UndoBar.RestoreFromRecycleBin(new List<string> { onePath });
+                            restore();
                         }
                         catch (Exception ex) { Ui.LogError(ex, "保留桌面快捷方式"); }
                     };
@@ -1332,7 +1400,7 @@ namespace Clover
                             if (watcher != null && watcher.DesktopCleaner != null)
                                 foreach (string p in all) watcher.DesktopCleaner.GrantExemption(p);
 
-                            UndoBar.RestoreFromRecycleBin(all);
+                            restore();
                         }
                         catch (Exception ex) { Ui.LogError(ex, "撤销桌面移除"); }
                     };
@@ -1374,6 +1442,8 @@ namespace Clover
             try
             {
                 if (settings == null) return;
+                lock (settings)
+                {
                 if (settings.DesktopKeepTargets == null)
                     settings.DesktopKeepTargets = new List<string>();
 
@@ -1392,7 +1462,8 @@ namespace Clover
                 // ---- 加入保留 ----
                 // ★ 第一步：先登记，再做任何文件操作
                 DesktopKeep.AddKey(settings.DesktopKeepTargets, key);
-                settings.Save();
+                if (!settings.SaveChecked("desktopKeepTargets")) throw new IOException("保留例外未能保存，未创建快捷方式");
+                }
 
                 // ★ 第二步：桌面上没有就创建一个（此时已在名单里，watcher 不会移走）
                 try

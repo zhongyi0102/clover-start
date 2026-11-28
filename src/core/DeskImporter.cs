@@ -163,8 +163,10 @@ namespace Clover
             DropSpec spec, ImportMode mode)
         {
             Result r = new Result();
+            FileOperationLifetime.Scope scope = null;
             try
             {
+                scope = FileOperationLifetime.Enter("批量导入 → " + destDir);
                 if (paths == null || string.IsNullOrEmpty(destDir)) return r;
 
                 if (!Directory.Exists(destDir))
@@ -241,6 +243,7 @@ namespace Clover
                 r.Failed.Add("(整体)");
                 r.Reasons.Add(ex.Message);
             }
+            finally { if (scope != null) { if (r.Failed.Count > 0) scope.Fail(); scope.Dispose(); } }
             return r;
         }
 

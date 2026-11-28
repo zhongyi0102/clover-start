@@ -134,6 +134,7 @@ namespace Clover
             {
                 if (a == null) continue;
                 string cat = Get(a.Path);
+                if (cat == null) foreach (string alias in a.AliasPaths) { cat = Get(alias); if (cat != null) break; }
                 if (cat == null) continue;
                 if (!string.Equals(a.Category, cat, StringComparison.Ordinal)) n++;
                 a.Category = cat;

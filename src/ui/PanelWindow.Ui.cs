@@ -286,6 +286,8 @@ namespace Clover
             {
                 if (result == null || AppClassification.IsNonAppEntry(result.Name, result.Path)) return false;
                 if (hiddenApps != null && hiddenApps.IsHidden(result.Path)) return false;
+                AppItem matched = FindSearchApp(result);
+                if (matched != null && matched.Hidden) return false;
                 if (catalog == null || result == null) return true;
                 foreach (AppItem app in catalog.Apps)
                 {
@@ -300,6 +302,10 @@ namespace Clover
             searchResults.UsageProvider = delegate(string path) { return usage == null ? 0 : usage.GetCount(path); };
             searchResults.LastUsedProvider = delegate(string path) { return usage == null ? 0 : usage.GetLast(path); };
             searchResults.ResultOpened = delegate(string path) { RecordAppUsage(path); };
+            searchResults.Notice = delegate(string message)
+            {
+                if (footerHint != null) footerHint.Text = message ?? "";
+            };
             searchResults.ResultsChanged = delegate
             {
                 try { UpdateSearchFooter(); } catch { }

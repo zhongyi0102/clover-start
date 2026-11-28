@@ -16,14 +16,17 @@ namespace Clover
             if (!ok) failed++;
         }
 
-        sealed class FakePlatform : Autostart.IPlatform
+        sealed class FakePlatform : Autostart.IPlatform, Autostart.ILegacyApproval
         {
             public Autostart.TaskInfo Task = new Autostart.TaskInfo();
             public bool Legacy;
+            public bool LegacyDisabled;
+            public bool LegacyEnabled() { return !LegacyDisabled; }
             public bool RegisterFails;
             public bool DeleteTaskFails;
             public bool DeleteLegacyFails;
             public bool CreateLegacyFails;
+            public bool SetTaskFails, SetLegacyFails;
             public Autostart.TaskPlan LastPlan;
             public readonly List<string> Events = new List<string>();
 
@@ -54,6 +57,18 @@ namespace Clover
                 Events.Add("delete-task");
                 if (DeleteTaskFails) throw new IOException("task locked");
                 Task = new Autostart.TaskInfo();
+            }
+            public void SetTaskEnabled(Autostart.TaskInfo expected, bool enabled)
+            {
+                Events.Add("set-task");
+                if (SetTaskFails) throw new IOException("task locked");
+                Task.Enabled = enabled;
+            }
+            public void SetLegacyEnabled(bool enabled)
+            {
+                Events.Add("set-legacy");
+                if (SetLegacyFails) throw new IOException("legacy locked");
+                LegacyDisabled = !enabled;
             }
 
             public bool LegacyShortcutExists()
@@ -138,6 +153,9 @@ namespace Clover
                 Check(string.Equals(parsed.ExecutablePath, exe, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(parsed.WorkingDirectory, dir, StringComparison.OrdinalIgnoreCase),
                     "真实任务 XML 正确读取命令与工作目录");
+                Check(Autostart.ParseTaskXml(xml.Replace("<Settings>", "<Settings><Enabled>true</Enabled>")).DefinitionFingerprint
+                    == Autostart.ParseTaskXml(xml.Replace("<Settings>", "<Settings><Enabled>false</Enabled>")).DefinitionFingerprint,
+                    "自身任务启用位不改变定义凭证，普通开关无需重注册");
 
                 Autostart.TaskInfo delayed = Autostart.ParseTaskXml(
                     xml.Replace("<LogonTrigger />", "<LogonTrigger><Delay>PT30S</Delay></LogonTrigger>"));
@@ -177,7 +195,7 @@ namespace Clover
                 Check(!b.Success, "两种自启方式都失败时返回失败");
                 Check(!blocked.Legacy, "失败后不伪造启用状态");
 
-                // 6. 错路径/禁用任务不能冒充当前版本已启用；再次启用会修复
+                // 6. 系统启用状态与配置有效性分别呈现；普通开关不重写定义。
                 FakePlatform stale = new FakePlatform();
                 stale.Task = new Autostart.TaskInfo
                 {
@@ -187,33 +205,35 @@ namespace Clover
                 Check(!Autostart.Inspect(exe, stale).ScheduledTaskValid,
                     "旧路径任务不算当前版本已启用");
                 Autostart.Result repaired = Autostart.Enable(exe, stale);
-                Check(repaired.Success && repaired.UsingScheduledTask, "启用操作会修复旧路径任务");
-                Check(string.Equals(stale.Task.ExecutablePath, exe, StringComparison.OrdinalIgnoreCase),
-                    "修复后指向当前程序");
+                Check(!repaired.Success, "旧路径任务异常时要求核对，不自动改写");
+                Check(string.Equals(stale.Task.ExecutablePath, Path.Combine(dir, "old.exe"), StringComparison.OrdinalIgnoreCase),
+                    "保留旧任务目标供核对");
+                stale.Task.ExecutablePath = exe;
 
                 stale.Task.WorkingDirectory = Path.Combine(dir, "wrong");
                 Check(!Autostart.Inspect(exe, stale).ScheduledTaskValid,
                     "错误工作目录不会被误判为有效任务");
-                Check(Autostart.Enable(exe, stale).Success
-                    && string.Equals(stale.Task.WorkingDirectory, dir, StringComparison.OrdinalIgnoreCase),
-                    "启用操作会修复工作目录");
+                Check(Autostart.Enable(exe, stale).Success && stale.Task.WorkingDirectory == Path.Combine(dir, "wrong"),
+                    "普通启用保留工作目录并提示配置核对");
+                stale.Task.WorkingDirectory = dir;
 
                 stale.Task.PolicyValid = false;
                 Check(!Autostart.Inspect(exe, stale).ScheduledTaskValid,
-                    "旧任务策略不符合快速模式时会重建");
-                Check(Autostart.Enable(exe, stale).Success && stale.Task.PolicyValid,
-                    "启用操作会修复任务策略");
+                    "旧任务策略不符合快速模式时单独提示核对");
+                Check(Autostart.Enable(exe, stale).Success && !stale.Task.PolicyValid && Autostart.Inspect(exe, stale).Enabled,
+                    "策略异常仍对应Windows已启用，不误显示关闭");
+                Check(Autostart.Inspect(exe, stale).Mode.Contains("配置需核对"), "配置异常有独立状态说明");
 
                 stale.Task.Arguments = "--reset-all";
                 Check(!Autostart.Inspect(exe, stale).ScheduledTaskValid,
                     "带维护参数的任务不冒充正常自启");
-                Check(Autostart.Enable(exe, stale).Success
-                    && string.IsNullOrEmpty(stale.Task.Arguments), "启用操作会清除异常启动参数");
+                Check(!Autostart.Enable(exe, stale).Success && stale.Task.Arguments == "--reset-all", "异常参数不自动重写");
+                stale.Task.Arguments = "";
 
                 stale.Task.Enabled = false;
                 Check(!Autostart.Inspect(exe, stale).Enabled, "禁用的计划任务不算已启用");
 
-                // 7. 关闭时同时清理新旧两种方式
+                // 7. 普通关闭禁用新旧方式，明确回滚才移除定义。
                 FakePlatform both = new FakePlatform();
                 both.Legacy = true;
                 both.Task = new Autostart.TaskInfo
@@ -223,15 +243,20 @@ namespace Clover
                 };
                 Autostart.Result off = Autostart.Disable(both);
                 Check(off.Success && off.Changed, "关闭开机自启成功");
-                Check(!both.Task.Exists && !both.Legacy, "关闭时新旧入口都被清理");
+                Check(both.Task.Exists && !both.Task.Enabled && both.Legacy && both.LegacyDisabled, "关闭时新旧定义保留，只禁用");
+                Check(IndexOf(both.Events, "delete-task") < 0 && IndexOf(both.Events, "delete-legacy") < 0, "普通关闭不删除定义");
+                Check(Autostart.Enable(exe, both).Success && both.Task.Enabled, "重新开启保留任务定义");
+                Check(both.LegacyDisabled, "开启已有任务不同时重新开启兼容入口");
+                Check(Autostart.Remove(both).Success && !both.Task.Exists && !both.Legacy, "明确回滚才删除自身入口");
 
-                // 8. 删除失败不能谎报成功
+                // 8. 禁用失败不能谎报成功。
                 FakePlatform locked = new FakePlatform();
                 locked.Task.Exists = true;
-                locked.DeleteTaskFails = true;
+                locked.Task.Enabled = true;
+                locked.SetTaskFails = true;
                 Autostart.Result lockResult = Autostart.Disable(locked);
-                Check(!lockResult.Success, "计划任务删除失败会报告失败");
-                Check(locked.Task.Exists, "删除失败的任务仍可被复核出来");
+                Check(!lockResult.Success, "计划任务禁用失败会报告失败");
+                Check(locked.Task.Exists && locked.Task.Enabled, "禁用失败的任务保留原始启用状态");
 
                 // 9. 已是快速任务时幂等，不重复注册
                 FakePlatform stable = new FakePlatform();
@@ -245,6 +270,21 @@ namespace Clover
                 Check(IndexOf(stable.Events, "register-task") < 0, "有效任务不重复注册");
                 Check(Autostart.Inspect(exe, stable).Mode == "登录计划任务（快速）",
                     "快速模式状态文案准确");
+
+                FakePlatform systemDisabled = new FakePlatform { Legacy = true, LegacyDisabled = true };
+                Check(!Autostart.Inspect(exe, systemDisabled).Enabled, "系统禁用的旧快捷方式不显示归位自启已开启");
+                Check(Autostart.MigrateLegacy(exe, systemDisabled).Success && IndexOf(systemDisabled.Events, "register-task") < 0,
+                    "系统禁用的旧快捷方式不自动迁移重新启用");
+                systemDisabled.RegisterFails = true;
+                Check(Autostart.Enable(exe, systemDisabled).Success && !systemDisabled.LegacyDisabled,
+                    "用户主动开启系统禁用兼容入口，仅切换系统状态");
+                Check(IndexOf(systemDisabled.Events, "register-task") < 0, "兼容入口重新启用不新建任务");
+                FakePlatform disabledTask = new FakePlatform { Legacy = true, Task = new Autostart.TaskInfo { Exists = true, Enabled = false } };
+                Check(Autostart.MigrateLegacy(exe, disabledTask).Success && !disabledTask.Task.Enabled
+                    && disabledTask.Legacy && IndexOf(disabledTask.Events, "register-task") < 0,
+                    "旧兼容入口存在也不迁移重启用户已禁用的任务");
+                FakePlatform unreadable = new FakePlatform { Legacy = true, LegacyDisabled = false, SetLegacyFails = true };
+                Check(!Autostart.Disable(unreadable).Success && unreadable.Legacy, "兼容禁用失败保留现场");
             }
             finally
             {

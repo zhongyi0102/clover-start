@@ -575,31 +575,31 @@ namespace Clover
                 if (a == null || string.IsNullOrEmpty(a.Path) || target == null) return;
 
                 string path = a.Path;
-                System.Threading.Thread t = new System.Threading.Thread(delegate()
+                WeakReference imageTarget = new WeakReference(target), glyphTarget = new WeakReference(glyph);
+                var dispatcher = target.Dispatcher;
+                AppIcons.GetAsync(path, delegate(ImageSource src)
                 {
-                    ImageSource src = null;
-                    try { src = AppIcons.Get(path); }
-                    catch { src = null; }
-
                     if (src == null) return;
 
                     try
                     {
-                        Application.Current.Dispatcher.BeginInvoke((Action)delegate
+                        if (dispatcher.HasShutdownStarted) return;
+                        dispatcher.BeginInvoke((Action)delegate
                         {
                             try
                             {
-                                target.Source = src;
-                                target.Visibility = Visibility.Visible;
-                                if (glyph != null) glyph.Visibility = Visibility.Collapsed;
+                                Image current = imageTarget.Target as Image;
+                                TextBlock placeholder = glyphTarget.Target as TextBlock;
+                                if (current == null) return;
+                                current.Source = src;
+                                current.Visibility = Visibility.Visible;
+                                if (placeholder != null) placeholder.Visibility = Visibility.Collapsed;
                             }
                             catch { }
                         });
                     }
                     catch { }
                 });
-                t.IsBackground = true;
-                t.Start();
             }
             catch { }
         }

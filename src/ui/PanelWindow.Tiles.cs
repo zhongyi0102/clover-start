@@ -20,13 +20,13 @@ namespace Clover
     partial class PanelWindow
     {
         /// <summary>
-        /// 「常用」只包含最近 72 小时启动过的用户应用，无固定名单、无数量上限。
+        /// 「常用」先列人工固定，再列最近 72 小时启动过的用户应用，无数量上限。
         ///
         /// **不设上限**：早期版本截断到前 12 个，导致右键「添加到常用」在
         /// 使用榜已满时点了没反应 —— 用户看不到任何变化，以为功能坏了。
         /// 现在全部列出，靠磁贴区自身滚动承载。
         ///
-        /// 旧固定记录不参与显示、分类或排序；不删除真实启动记录。
+        /// 固定不伪造启动次数，旧有效固定记录继续使用。
         ///
         /// Hidden、低价值与电脑入口始终过滤，启动记录不能覆盖分类。
         /// </summary>
@@ -35,6 +35,13 @@ namespace Clover
             List<AppItem> recent = new List<AppItem>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             long nowTicks = DateTime.UtcNow.Ticks;
+            List<AppItem> pinned = new List<AppItem>();
+            if (settings != null && settings.PinnedCommon != null)
+                foreach (string path in settings.PinnedCommon)
+                {
+                    AppItem a = FindAppByPath(path);
+                    if (CommonUsagePolicy.CanPin(a) && seen.Add(a.Path)) pinned.Add(a);
+                }
             foreach (AppItem a in catalog.Apps)
             {
                 if (!IsCommonByUsage(a, CommonDismissedAt(a.Path), nowTicks)) continue;
@@ -43,14 +50,35 @@ namespace Clover
             // 近三天有持续使用的优先，再比较近期启动次数与最后启动时间。
             recent.Sort(delegate(AppItem a, AppItem b)
             {
-                int c = usage == null ? 0 : usage.GetRecentDays(b.Path, nowTicks).CompareTo(usage.GetRecentDays(a.Path, nowTicks));
-                if (c == 0 && usage != null) c = usage.GetRecentCount(b.Path, nowTicks).CompareTo(usage.GetRecentCount(a.Path, nowTicks));
+                int c = usage == null ? 0 : RecentDays(b, nowTicks).CompareTo(RecentDays(a, nowTicks));
+                if (c == 0 && usage != null) c = RecentCount(b, nowTicks).CompareTo(RecentCount(a, nowTicks));
                 if (c == 0) c = b.LastUsed.CompareTo(a.LastUsed);
                 return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
             });
-            return recent;
+            pinned.AddRange(recent);
+            return pinned;
         }
 
+        bool IsCommonPinned(AppItem app)
+        {
+            return CommonUsagePolicy.CanPin(app) && settings != null
+                && (CommonUsagePolicy.IsPinned(settings.PinnedCommon, app.Path) || app.AliasPaths.Exists(p => CommonUsagePolicy.IsPinned(settings.PinnedCommon, p)));
+        }
+        int RecentDays(AppItem app, long nowTicks) { var paths = new List<string>(app.AliasPaths); paths.Add(app.Path); return usage.GetRecentDays(paths, nowTicks); }
+        int RecentCount(AppItem app, long nowTicks)
+        {
+            int count = usage.GetRecentCount(app.Path, nowTicks);
+            foreach (string alias in app.AliasPaths) count += usage.GetRecentCount(alias, nowTicks);
+            return count;
+        }
+
+        // Stable partition after manual sorting: a drag never mixes pinned and automatic items.
+        void RegroupCommonPins(List<AppItem> list)
+        {
+            List<AppItem> pins = list.FindAll(IsCommonPinned);
+            List<AppItem> recent = list.FindAll(a => !IsCommonPinned(a));
+            list.Clear(); list.AddRange(pins); list.AddRange(recent);
+        }
 
 
         /// <summary>
@@ -91,6 +119,7 @@ namespace Clover
                 {
                     if (a == null || string.IsNullOrEmpty(a.Path)) continue;
                     if (string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase)) return a;
+                    if (a.AliasPaths.Exists(alias => string.Equals(alias, path, StringComparison.OrdinalIgnoreCase))) return a;
                 }
             }
             catch { }
@@ -103,7 +132,11 @@ namespace Clover
             long at;
             if (string.IsNullOrEmpty(path) || settings == null || settings.CommonDismissed == null)
                 return 0;
-            return settings.CommonDismissed.TryGetValue(path, out at) ? at : 0;
+            long result = settings.CommonDismissed.TryGetValue(path, out at) ? at : 0;
+            var app = FindAppByPath(path);
+            if (app != null) foreach (string alias in app.AliasPaths)
+                if (settings.CommonDismissed.TryGetValue(alias, out at)) result = Math.Max(result, at);
+            return result;
         }
 
         /// <summary>
@@ -405,7 +438,8 @@ namespace Clover
 
             ApplyCustomOrder(list);
 
-            // 常用只有一套顺序；全部仍保持角色与商店稳定分区。
+            if (current == "常用") RegroupCommonPins(list);
+            // 全部仍保持角色与商店稳定分区。
             if (current == "") RegroupAllSections(list);
 
             // ---- 低价值段：在 ApplyCustomOrder **之后**切分 ----
@@ -620,12 +654,14 @@ namespace Clover
         Border MakeCommonListHeader(int count)
         {
             string mode = CommonManualSort() ? "手动排序" : "自动排序";
-            string hint = mode + " · 面板启动记录 · 3 天未用退出本页";
+            int pins = CommonApps().FindAll(IsCommonPinned).Count;
+            string hint = pins > 0 ? mode + " · 固定 " + pins + " 项优先 · 其余 3 天未用退出"
+                : mode + " · 面板启动记录 · 3 天未用退出本页";
             Border header = MakeCommonSectionHeader("常用", count, hint);
             header.Tag = TileSectionCommonTag;
             Grid row = header.Child as Grid;
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            Button reset = MakeDeskToolButton("恢复自动排序", "只恢复常用排序，不删除启动记录，也不影响全部页", RestoreCommonAutoSort);
+            Button reset = MakeDeskToolButton("恢复自动排序", "固定项仍在前面；只恢复常用排序，不取消固定或删除启动记录，也不影响全部页", RestoreCommonAutoSort);
             reset.IsEnabled = CommonManualSort();
             reset.Opacity = reset.IsEnabled ? 1 : 0.55;
             Grid.SetColumn(reset, 2);
@@ -781,7 +817,9 @@ namespace Clover
             int lowCount = CountLowValueVisible();
             footerCount.Inlines.Clear();
 
-            Run head = new Run("共 " + visible + " 个应用");
+            HashSet<string> applicationGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AppItem app in catalog.Apps) if (app != null && !app.Hidden && !app.ExcludedEntry && app.Role != AppRole.Computer) applicationGroups.Add(LaunchEntries.Group(app));
+            Run head = new Run("共 " + applicationGroups.Count + " 个应用 / " + visible + " 个入口");
             head.Foreground = Ui.Sub;
             footerCount.Inlines.Add(head);
 
@@ -829,6 +867,15 @@ namespace Clover
                     catch (Exception ex) { Ui.LogError(ex, "打开低价值清单"); }
                 };
                 footerCount.Inlines.Add(lowLink);
+            }
+            List<AppItem> reviews = catalog.Apps.FindAll(a => !string.IsNullOrEmpty(a.ReviewNotice));
+            if (reviews.Count > 0)
+            {
+                footerCount.Inlines.Add(new Run("，"));
+                Hyperlink review = new Hyperlink(new Run(reviews.Count + " 项待核对")) { Foreground = Ui.AccentText, Focusable = true };
+                AutomationProperties.SetName(review, "核对应用来源设置冲突");
+                review.Click += delegate { LaunchEntryWindow.OpenReviews(baseDir, catalog.Apps, delegate { CatalogPreloader.Invalidate(); RefreshCatalogQuiet(); }); };
+                footerCount.Inlines.Add(review);
             }
         }
 
@@ -899,6 +946,7 @@ namespace Clover
                 if (ordered.Count == 0 && common) return false;
 
                 ApplyCustomOrder(ordered);
+                if (common) RegroupCommonPins(ordered);
                 if (!common) RegroupAllSections(ordered);
 
                 bool collapseLow = !common && settings != null && settings.CollapseLowValue;
@@ -1020,14 +1068,82 @@ namespace Clover
         }
 
 
-        static void UpdateTilePresentation(Border tile, AppItem app)
+        void UpdateTilePresentation(Border tile, AppItem app)
         {
             if (tile == null) return;
             tile.ToolTip = TileToolTipOf(app);
+            StackPanel labels = tile.Child as StackPanel;
+            if (labels != null) foreach (UIElement child in labels.Children)
+            {
+                Border clipped = child as Border;
+                TextBlock label = clipped == null ? child as TextBlock : clipped.Child as TextBlock;
+                if (label != null && Equals(label.Tag, "app-name"))
+                {
+                    bool qualified = !string.IsNullOrEmpty(app.DisplayQualifier) || LaunchEntries.IsCustom(app);
+                    label.Text = qualified ? app.Name : DisplayNameOf(app);
+                    label.MaxHeight = qualified ? 15 : 30; if (clipped != null) clipped.MaxHeight = label.MaxHeight;
+                }
+                if (label != null && Equals(label.Tag, "entry-purpose"))
+                { label.Text = LaunchEntries.IsCustom(app) ? app.EntryPurpose : app.DisplayQualifier; label.ToolTip = label.Text; label.Visibility = string.IsNullOrEmpty(label.Text) ? Visibility.Collapsed : Visibility.Visible; }
+            }
             bool low = app != null && app.LowValue;
             tile.Opacity = low && !Ui.HasAutomaticPalette ? 0.45 : 1.0;
             Grid box = FindTileIconBox(tile);
             if (box != null) box.Opacity = low && Ui.HasAutomaticPalette ? 0.45 : 1.0;
+            UpdateCommonPinBadge(tile, app);
+            UpdateCompanionBadge(tile, app);
+        }
+
+        void UpdateCompanionBadge(Border tile, AppItem app)
+        {
+            Grid box = FindTileIconBox(tile); if (box == null) return;
+            Button badge = null;
+            foreach (UIElement child in box.Children) if (child is Button && Equals(((Button)child).Tag, "companion-entry")) badge = (Button)child;
+            if (badge == null)
+            {
+                badge = new Button { Content = Ui.T("+", 14, Ui.Fg, FontWeights.SemiBold), Tag = "companion-entry", Width = 24, Height = 24,
+                    Padding = new Thickness(0), HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, -10, -4),
+                    Background = Ui.SearchBg, Foreground = Ui.Fg, BorderBrush = Ui.Line, BorderThickness = new Thickness(1), Template = UiButtons.Template(Ui.R.Sm),
+                    ToolTip = "发现可能的汉化启动程序：点击填写并核对，尚未确认用途、兼容性或安全；不会自动运行" };
+                AutomationProperties.SetName(badge, "发现配套入口，核对后添加到面板");
+                badge.Click += delegate { LaunchEntryWindow.Open(baseDir, app, delegate { CatalogPreloader.Invalidate(); RefreshCatalogQuiet(); }, catalog.Apps, LaunchEntryOpenIntent.Companion); };
+                box.Children.Add(badge);
+            }
+            badge.Visibility = app.HasCompanionCandidate && !LaunchEntries.IsCustom(app) ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        const string CommonPinBadgeTag = "common-pin-badge";
+        void UpdateCommonPinBadge(Border tile, AppItem app)
+        {
+            Grid box = FindTileIconBox(tile);
+            if (box == null) return;
+            FrameworkElement badge = null;
+            foreach (UIElement child in box.Children)
+            {
+                FrameworkElement element = child as FrameworkElement;
+                if (element != null && Equals(element.Tag, CommonPinBadgeTag)) { badge = element; break; }
+            }
+            bool pinned = showingCommon && IsCommonPinned(app);
+            if (pinned && badge == null)
+            {
+                // Reuse the panel's Windows icon font and fixed overlay slot.
+                badge = new TextBlock
+                {
+                    Text = "\uE718", FontFamily = Ui.Mdl, TextAlignment = TextAlignment.Center,
+                    Tag = CommonPinBadgeTag, FontSize = 12, Width = 14, Height = 14,
+                    HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, -3, -7, 0), IsHitTestVisible = false, Focusable = false
+                };
+                box.Children.Add(badge);
+            }
+            if (badge != null)
+            {
+                badge.Visibility = pinned ? Visibility.Visible : Visibility.Collapsed;
+                ((TextBlock)badge).Foreground = Ui.Fg;
+            }
+            tile.ToolTip = TileToolTipOf(app) + (pinned ? "\n已固定到常用" : "");
+            AutomationProperties.SetName(tile, DisplayNameOf(app) + (pinned ? "，已固定到常用" : ""));
         }
 
 
@@ -1541,7 +1657,7 @@ namespace Clover
             try
             {
                 if (a == null) return "";
-                string name = a.Name ?? "";
+                string name = LaunchEntries.Label(a);
                 if (HasStoreLabel(a))
                     return name + " ·商店";
                 return name;
@@ -1566,7 +1682,8 @@ namespace Clover
                 const string hint = "\n双击启动";
 
                 string name = DisplayNameOf(a);
-                if (a == null || !a.LowValue) return name + hint;
+                if (a == null || !a.LowValue) return name + hint + (LaunchEntries.IsCustom(a) ? "\n" + a.LaunchExecutable + "\n参数：" + a.LaunchArguments : "\n" + LaunchEntries.Target(a))
+                    + (a != null && a.HasCompanionCandidate ? "\n发现配套入口，点击 + 核对后添加" : "");
 
                 string detail = a.LowValueDetail;
                 if (string.IsNullOrWhiteSpace(detail))
@@ -1646,7 +1763,7 @@ namespace Clover
             iconBox.Opacity = a != null && a.LowValue && Ui.HasAutomaticPalette ? 0.45 : 1.0;
 
             TextBlock name = new TextBlock();
-            name.Text = DisplayNameOf(a);
+            name.Text = LaunchEntries.IsCustom(a) || !string.IsNullOrEmpty(a.DisplayQualifier) ? a.Name : DisplayNameOf(a); name.Tag = "app-name";
             name.FontFamily = Ui.YaHei;
             name.FontSize = 11.5;
             name.Foreground = Ui.Fg;
@@ -1664,8 +1781,19 @@ namespace Clover
             nameClip.Child = name;
             nameClip.HorizontalAlignment = HorizontalAlignment.Center;
             sp.Children.Add(nameClip);
+            {
+                bool qualified = LaunchEntries.IsCustom(a) || !string.IsNullOrEmpty(a.DisplayQualifier);
+                if (qualified) { name.MaxHeight = 15; nameClip.MaxHeight = 15; }
+                TextBlock purpose = Ui.T(LaunchEntries.IsCustom(a) ? a.EntryPurpose : a.DisplayQualifier, 11.5, Ui.Fg); purpose.Tag = "entry-purpose";
+                purpose.TextAlignment = TextAlignment.Center; purpose.TextTrimming = TextTrimming.CharacterEllipsis;
+                purpose.MaxWidth = 88; purpose.MaxHeight = 15; purpose.ToolTip = purpose.Text;
+                purpose.Visibility = qualified ? Visibility.Visible : Visibility.Collapsed;
+                sp.Children.Add(purpose);
+            }
 
             b.Child = sp;
+            UpdateCommonPinBadge(b, a);
+            UpdateCompanionBadge(b, a);
             Point downPt = new Point();
             bool tileDrag = false;
             // 本次按下的连击数，供松手时判定「双击启动」。
@@ -1847,7 +1975,7 @@ namespace Clover
         {
             if (state == null || state.App == null || state.RequestPending) return;
             state.RequestPending = true;
-            string path = state.App.Path;
+            string path = LaunchEntries.Icon(state.App);
             int generation = state.Generation;
             FrameworkElement expectedVisual = state.Visual;
 
@@ -2187,10 +2315,14 @@ namespace Clover
 
                 List<AppItem> low = LowValueApps();
                 LowValueListDialog dlg = new LowValueListDialog(this, low);
-                bool confirmed = dlg.ShowDialog();
-                if (!confirmed) return;
-
-                List<AppItem> chosen = dlg.SelectedItems;
+                dlg.Show(delegate(List<AppItem> chosen) { ApplyLowValueSelection(chosen); });
+            }
+            catch (Exception ex) { Ui.LogError(ex, "显示低价值清单"); }
+        }
+        void ApplyLowValueSelection(List<AppItem> chosen)
+        {
+            try
+            {
                 if (chosen == null || chosen.Count == 0) return;
 
                 if (settings.LowValueMarked == null) settings.LowValueMarked = new List<string>();
@@ -2212,13 +2344,62 @@ namespace Clover
 
 
         /// <summary>
-        /// 常用页仅提供暂时移除，不再提供固定或手动添加。
+        /// 普通常用项可以暂时移除；固定项必须先明确取消固定。
         /// </summary>
-        internal static CommonMenuAction CommonMenuFor(bool showingCommon, int usage)
+        internal static CommonMenuAction CommonMenuFor(bool showingCommon, int usage, bool pinned = false)
         {
-            if (showingCommon && usage > 0) return CommonMenuAction.DismissRecent;
+            if (showingCommon && usage > 0 && !pinned) return CommonMenuAction.DismissRecent;
             return CommonMenuAction.None;
         }
+
+        bool SetCommonPinned(AppItem app, bool pinned)
+        {
+            if (settings == null || app == null || string.IsNullOrEmpty(app.Path)) return false;
+            if (pinned && !CommonUsagePolicy.CanPin(app)) return false;
+            CancelTileDrag();
+            lock (settings)
+            {
+                List<string> before = settings.PinnedCommon;
+                List<string> updated = before == null ? new List<string>() : new List<string>(before);
+                bool altered = false;
+                foreach (string alias in app.AliasPaths) altered |= updated.RemoveAll(p => string.Equals(p, alias, StringComparison.OrdinalIgnoreCase)) > 0;
+                altered |= CommonUsagePolicy.SetPinned(updated, app.Path, pinned);
+                if (!altered) return true;
+                settings.PinnedCommon = updated;
+                if (!settings.SaveChecked("pinnedCommon"))
+                {
+                    settings.PinnedCommon = before;
+                    ShowToast("固定设置保存失败，原状态已保留");
+                    return false;
+                }
+            }
+            RefreshNavCountsInPlace();
+            if (current != FilesCategory && !IsDeskTab(current))
+            {
+                // Search ranking is intentionally unchanged; the next common render uses pins.
+                if (searchBox == null || searchBox.Text.Trim().Length == 0)
+                    if (!TryRefreshCurrentTilesInPlace()) RenderApps();
+            }
+            ShowToast((pinned ? "已固定到常用：" : "已取消固定，启动记录已保留：") + app.Name);
+            return true;
+        }
+
+        MenuItem MakeCommonPinMenuItem(AppItem app)
+        {
+            bool pinned = IsCommonPinned(app);
+            MenuItem item = new MenuItem
+            {
+                Header = pinned ? "取消固定到常用" : "固定到常用", IsEnabled = pinned || CommonUsagePolicy.CanPin(app),
+                ToolTip = pinned ? "只取消固定；有近期使用记录的应用仍在常用，不删除应用或启动历史"
+                    : CommonUsagePolicy.CanPin(app) ? "常用页优先显示，三天不用也保留；不改变应用分类或启动记录"
+                    : "仅可固定未隐藏的用户应用；请先在应用分类中核对角色"
+            };
+            item.Click += delegate { SetCommonPinned(app, !pinned); };
+            return item;
+        }
+
+        internal MenuItem TestCommonPinMenu(string path) { return MakeCommonPinMenuItem(FindAppByPath(path)); }
+        internal bool TestPinCommon(string path, bool pinned) { return SetCommonPinned(FindAppByPath(path), pinned); }
 
 
         /// <summary>
@@ -2257,6 +2438,9 @@ namespace Clover
             try
             {
                 if (a == null || settings == null || string.IsNullOrEmpty(a.Path)) return;
+                if (IsCommonPinned(a)) return;
+                lock (settings)
+                {
                 if (settings.CommonDismissed == null)
                     settings.CommonDismissed = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
@@ -2265,6 +2449,7 @@ namespace Clover
                 if (last <= 0) last = DateTime.UtcNow.Ticks;
                 settings.CommonDismissed[a.Path] = last;
                 settings.Save();
+                }
                 SyncCommonOrder(a.Path);
 
                 RefreshNavCountsInPlace();
@@ -2286,6 +2471,12 @@ namespace Clover
             openDir.Header = "打开文件所在位置";
             openDir.Click += delegate { OpenContainingFolder(a); };
             cm.Items.Add(openDir);
+            MenuItem entries = new MenuItem { Header = "启动入口…", IsEnabled = !string.IsNullOrEmpty(LaunchEntries.Target(a)), ToolTip = "查看正式入口、核对汉化／第三方启动器；仅支持本地EXE，不设置默认或自启" };
+            entries.Click += delegate { LaunchEntryWindow.Open(baseDir, a, delegate { CatalogPreloader.Invalidate(); RefreshCatalogQuiet(); }, catalog.Apps); };
+            cm.Items.Add(entries);
+            MenuItem startup = new MenuItem { Header = "自启设置…", ToolTip = "添加登录自启、延迟或受支持的显示／后台策略；已有入口先核对。" };
+            startup.Click += delegate { StartupSetupWindow.Open(this, null, a); };
+            cm.Items.Add(startup);
 
             // ---- 隐藏 / 取消隐藏 ----
             //
@@ -2325,8 +2516,9 @@ namespace Clover
             role.Items.Add(computer);
             cm.Items.Add(role);
 
-            // 常用仅基于真实启动，保留暂时移除，不提供固定入口。
-            switch (CommonMenuFor(showingCommon, a.Usage))
+            cm.Items.Add(new Separator());
+            cm.Items.Add(MakeCommonPinMenuItem(a));
+            switch (CommonMenuFor(showingCommon, a.Usage, IsCommonPinned(a)))
             {
                 case CommonMenuAction.DismissRecent:
                     cm.Items.Add(new Separator());
@@ -2517,6 +2709,7 @@ namespace Clover
             {
                 if (a == null || string.IsNullOrEmpty(a.Path)) return;
                 if (hiddenApps == null) hiddenApps = HiddenApps.Load(baseDir);
+                if (!hidden && (a.PanelSuppressed || a.AliasPaths.Exists(hiddenApps.IsHidden))) { RestoreHidden(a); return; }
 
                 bool changed = hidden ? hiddenApps.Hide(a.Path)
                     : hiddenApps.ReasonOf(a.Path).RetainOnRestore
@@ -2556,7 +2749,7 @@ namespace Clover
         {
             try
             {
-                string path = a == null ? null : a.Path;
+                string path = a == null ? null : LaunchEntries.IsCustom(a) ? a.LaunchExecutable : a.Path;
                 if (string.IsNullOrEmpty(path))
                 {
                     MessageBox.Show("这个应用没有可定位的路径。", AppBrand.Text("四叶草面板"));

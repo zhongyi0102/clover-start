@@ -55,7 +55,7 @@ namespace Clover
             this.panel = panel;
             this.onPicked = onPicked;
 
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Workspace);
             dlg.Title = AppBrand.Text("四叶草 · Wallpaper Engine 壁纸");
             dlg.Width = 760;
             dlg.Height = 620;
@@ -65,10 +65,7 @@ namespace Clover
             dlg.Owner = owner;
             dlg.Background = Ui.Bg;
             dlg.ResizeMode = ResizeMode.CanResize;
-            // 不占任务栏（这是配置对话框，一闪而过）。
-            // 配合 DialogChrome.Attach 去掉最小化按钮 ——
-            // 否则最小化后任务栏没图标，窗口再也找不回来。
-            dlg.ShowInTaskbar = false;
+            dlg.ShowInTaskbar = true;
             dlg.MinWidth = 520;
             dlg.MinHeight = 420;
 
@@ -182,10 +179,7 @@ namespace Clover
 
             dlg.Content = layout;
 
-            dlg.PreviewKeyDown += delegate(object s, KeyEventArgs e)
-            {
-                if (e.Key == Key.Escape) { dlg.Close(); e.Handled = true; }
-            };
+            AppWindows.Escape(dlg, delegate { if (searchBox.Text.Length == 0) return false; searchBox.Clear(); searchBox.Focus(); return true; });
 
             // 扫描放后台，不卡窗口打开
             dlg.Loaded += delegate { StartScan(null); };
@@ -555,7 +549,7 @@ namespace Clover
 
         public void Show()
         {
-            try { DialogChrome.Attach(dlg); dlg.ShowDialog(); }
+            try { AppWindows.ShowWorkspace("wallpaper", dlg); }
             catch (Exception ex) { Ui.LogError(ex, "显示壁纸选择窗口"); }
         }
     }

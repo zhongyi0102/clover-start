@@ -26,6 +26,8 @@ namespace Clover
             public string From = "";
             public string To = "";
             public string Time = "";
+            public string Identity = "", Fingerprint = "";
+            public bool Partial;
         }
 
         /// <summary>一个待收纳的候选文件。</summary>
@@ -48,6 +50,7 @@ namespace Clover
         public class MoveResult
         {
             public List<MoveEntry> Moved = new List<MoveEntry>();
+            public List<MoveEntry> Partial = new List<MoveEntry>();
             public List<string> Failed = new List<string>();
             public List<string> Reasons = new List<string>();
 
@@ -192,8 +195,10 @@ namespace Clover
         public static MoveResult Collect(List<string> paths, string destDir)
         {
             MoveResult r = new MoveResult();
+            FileOperationLifetime.Scope scope = null;
             try
             {
+                scope = FileOperationLifetime.Enter("批量收纳 → " + destDir);
                 if (paths == null || string.IsNullOrEmpty(destDir)) return r;
                 if (!Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
 
@@ -228,6 +233,8 @@ namespace Clover
                         VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, target);
                         if (!moved.Ok)
                         {
+                            if (moved.TargetPublished) r.Partial.Add(new MoveEntry { From = src, To = moved.Target,
+                                Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), Partial = true, Identity = moved.Identity, Fingerprint = moved.Fingerprint });
                             r.Failed.Add(name);
                             r.Reasons.Add(moved.Message);
                             continue;
@@ -237,6 +244,7 @@ namespace Clover
                         e.From = src;
                         e.To = moved.Target;
                         e.Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                        e.Identity = moved.Identity; e.Fingerprint = moved.Fingerprint;
                         r.Moved.Add(e);
 
                         // 上次事故暴露的缺口：必须记录「原路径 → 新路径」
@@ -254,6 +262,7 @@ namespace Clover
                 r.Failed.Add("(整体)");
                 r.Reasons.Add(ex.Message);
             }
+            finally { if (scope != null) { if (r.Failed.Count > 0) scope.Fail(); scope.Dispose(); } }
             return r;
         }
 
@@ -265,8 +274,10 @@ namespace Clover
         public static MoveResult PutBack(List<string> paths, string desktopDir)
         {
             MoveResult r = new MoveResult();
+            FileOperationLifetime.Scope scope = null;
             try
             {
+                scope = FileOperationLifetime.Enter("批量放回 → " + desktopDir);
                 if (paths == null || paths.Count == 0) return r;
 
                 if (string.IsNullOrEmpty(desktopDir) || !Directory.Exists(desktopDir))
@@ -300,6 +311,8 @@ namespace Clover
                         VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, target);
                         if (!moved.Ok)
                         {
+                            if (moved.TargetPublished) r.Partial.Add(new MoveEntry { From = src, To = moved.Target,
+                                Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), Partial = true, Identity = moved.Identity, Fingerprint = moved.Fingerprint });
                             r.Failed.Add(name);
                             r.Reasons.Add(moved.Message);
                             continue;
@@ -309,6 +322,7 @@ namespace Clover
                         e.From = src;
                         e.To = moved.Target;
                         e.Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                        e.Identity = moved.Identity; e.Fingerprint = moved.Fingerprint;
                         r.Moved.Add(e);
 
                         try { Log.Info("放回桌面: " + e.From + " → " + e.To); } catch { }
@@ -325,6 +339,7 @@ namespace Clover
                 r.Failed.Add("(整体)");
                 r.Reasons.Add(ex.Message);
             }
+            finally { if (scope != null) { if (r.Failed.Count > 0) scope.Fail(); scope.Dispose(); } }
             return r;
         }
 

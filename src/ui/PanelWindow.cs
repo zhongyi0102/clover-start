@@ -80,6 +80,7 @@ namespace Clover
 
         /// <summary>同一应用在 2 秒内的重复启动请求会被拦截并提示。</summary>
         readonly LaunchThrottle launchThrottle = new LaunchThrottle(2000);
+        readonly HashSet<string> pendingEntryLaunches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // ---- 拖放检测（防止拖拽中途被自动收起）----
         //
@@ -320,6 +321,7 @@ namespace Clover
 
         public PanelWindow(string baseDir, TriggerWindow trigger, Settings settings)
         {
+            AppWindows.Register(this, AppWindowKind.Overlay);
             this.baseDir = baseDir;
             this.trigger = trigger;
             this.settings = settings ?? Settings.Load(baseDir);
@@ -386,6 +388,8 @@ namespace Clover
             {
                 if (!IsVisible)
                 {
+                    if (searchDebounce != null) searchDebounce.Stop();
+                    if (searchResults != null) searchResults.Clear();
                     CancelVisibleContentLoad();
                     StopSmoothScroll(false);
                 }
@@ -393,6 +397,8 @@ namespace Clover
             Closed += delegate
             {
                 panelClosed = true;
+                if (searchDebounce != null) searchDebounce.Stop();
+                if (searchResults != null) searchResults.Shutdown();
                 CancelTileDrag();
                 CancelVisibleContentLoad();
                 StopSmoothScroll(false);
@@ -630,6 +636,13 @@ namespace Clover
         /// </summary>
         IntPtr OnResizeHitTest(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
+            if (msg == 0x007E || msg == 0x02E0 || msg == 0x001A)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+                {
+                    if (!panelClosed && IsVisible && !expanded) WindowPos.EnsureVisible(this);
+                }));
+            }
             const int WM_NCHITTEST = 0x0084;
             if (msg != WM_NCHITTEST) return IntPtr.Zero;
 
@@ -1761,6 +1774,8 @@ namespace Clover
 
         public void HidePanel()
         {
+            if (searchDebounce != null) searchDebounce.Stop();
+            if (searchResults != null) searchResults.Clear();
             CancelTileDrag();
             Ui.Log("HidePanel, visible=" + IsVisible);
             CancelVisibleContentLoad();
@@ -1969,10 +1984,7 @@ namespace Clover
 
         void ClampToScreen()
         {
-            double left, top;
-            WindowPos.ClampToVisible(Left, Top, Width, Height, out left, out top);
-            Left = left;
-            Top = top;
+            WindowPos.EnsureVisible(this);
         }
 
         void ApplySavedPhysicalLayout()
@@ -1994,44 +2006,36 @@ namespace Clover
                 Native.MONITORINFO info;
                 if (!Native.TryGetMonitorInfoForRect(rect, out info)) return rect;
                 Native.RECT wa = info.rcWork;
-                int width = Math.Max(1, rect.Right - rect.Left);
-                int height = Math.Max(1, rect.Bottom - rect.Top);
-                int maxWidth = Math.Max(1, wa.Right - wa.Left);
-                int maxHeight = Math.Max(1, wa.Bottom - wa.Top);
-                if (width > maxWidth) width = maxWidth;
-                if (height > maxHeight) height = maxHeight;
-
-                int x = rect.Left;
-                int y = rect.Top;
-                const int MinVisible = 120;
-                if (x + MinVisible > wa.Right) x = wa.Right - MinVisible;
-                if (x + width - MinVisible < wa.Left) x = wa.Left - width + MinVisible;
-                if (y < wa.Top) y = wa.Top;
-                if (y + MinVisible > wa.Bottom) y = wa.Bottom - MinVisible;
+                Rect fit = WindowPos.FitPhysical(new Rect(rect.Left, rect.Top,
+                    Math.Max(1, rect.Right - rect.Left), Math.Max(1, rect.Bottom - rect.Top)),
+                    new Rect(wa.Left, wa.Top, Math.Max(1, wa.Right - wa.Left), Math.Max(1, wa.Bottom - wa.Top)));
                 return new Native.RECT
                 {
-                    Left = x,
-                    Top = y,
-                    Right = x + width,
-                    Bottom = y + height
+                    Left = (int)fit.Left, Top = (int)fit.Top, Right = (int)fit.Right, Bottom = (int)fit.Bottom
                 };
             }
             catch { return rect; }
         }
 
 
-        void Launch(AppItem a)
+        async void Launch(AppItem a)
         {
             if (a == null || string.IsNullOrWhiteSpace(a.Path)) return;
             Ui.Log("Launch: " + a.Name + " path=" + a.Path);
+            string launchKey = AppPaths.Normalize(a.Path);
+            long launchAt = Stopwatch.GetTimestamp();
+            if (pendingEntryLaunches.Contains(launchKey) || launchThrottle.IsBlocked(launchKey, launchAt))
+            { ShowLaunchNotice("已发送启动请求：" + (a.Name ?? "应用") + "，请稍候"); return; }
             try
             {
-                string launchKey = AppPaths.Normalize(a.Path);
-                long launchAt = Stopwatch.GetTimestamp();
-                if (launchThrottle.IsBlocked(launchKey, launchAt))
+                if (LaunchEntries.IsCustom(a))
                 {
-                    ShowLaunchNotice("已发送启动请求：" + (a.Name ?? "应用") + "，请稍候");
-                    return;
+                    pendingEntryLaunches.Add(launchKey);
+                    using (var custom = await StartupManager.RunSta(delegate { return LaunchEntries.Prepare(a); }))
+                    {
+                        if (panelClosed) return;
+                        Process.Start(custom.Info); launchThrottle.MarkSent(launchKey, Stopwatch.GetTimestamp()); RecordAppUsage(a.Path); HidePanel(); return;
+                    }
                 }
 
                 // ---- 商店应用：走 explorer.exe shell:AppsFolder\<AUMID> ----
@@ -2079,6 +2083,7 @@ namespace Clover
                 Ui.Log("Launch error: " + ex.Message);
                 MessageBox.Show("无法启动 " + a.Name + "\r\n" + ex.Message, AppBrand.Text("四叶草面板"));
             }
+            finally { pendingEntryLaunches.Remove(launchKey); }
         }
 
         void ShowLaunchNotice(string message)
@@ -2106,13 +2111,14 @@ namespace Clover
                 AppItem app = FindAppByPath(appPath);
                 if (app != null && usage != null)
                 {
-                    app.Usage = usage.GetCount(appPath);
-                    app.LastUsed = usage.GetLast(appPath);
+                    app.Usage = usage.GetCount(app.Path);
+                    app.LastUsed = usage.GetLast(app.Path);
+                    foreach (string alias in app.AliasPaths) { app.Usage += usage.GetCount(alias); app.LastUsed = Math.Max(app.LastUsed, usage.GetLast(alias)); }
                 }
 
                 bool settingsChanged = false;
-                if (settings != null && settings.CommonDismissed != null)
-                    settingsChanged = settings.CommonDismissed.Remove(appPath);
+                if (settings != null) lock (settings)
+                { if (settings.CommonDismissed != null) settingsChanged = settings.CommonDismissed.Remove(appPath); }
                 if (settingsChanged) settings.Save();
 
                 unchecked { usageRevision++; }

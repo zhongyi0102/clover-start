@@ -62,7 +62,7 @@ namespace Clover
             {
                 if (plan == null) plan = new DeskRootChange.Plan();
 
-                Window dlg = new Window();
+                Window dlg = AppWindows.Create(AppWindowKind.Confirmation);
                 dlg.Title = "更改桌面存放目录";
                 dlg.Width = 520;
                 dlg.Height = 430;
@@ -145,7 +145,7 @@ namespace Clover
                     try { bMove.Focus(); } catch { }
                 };
 
-                dlg.ShowDialog();
+                DialogChrome.Attach(dlg); dlg.ShowDialog();
             }
             catch (Exception ex)
             {

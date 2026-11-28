@@ -69,6 +69,7 @@ namespace Clover
         readonly HashSet<string> selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Item currentItem;
         Item rangeAnchor;
+        readonly List<Item> keyboardRange = new List<Item>();
 
         // ---- 拖动状态 ----
         bool dragging;
@@ -77,6 +78,7 @@ namespace Clover
             new Dictionary<string, Point>(StringComparer.OrdinalIgnoreCase);
         Item dragAnchor;                  // 按下的那个图标
         bool dragMoved;
+        bool deferredSelectOnly;
         double dragPreviewDx;
         double dragPreviewDy;
 
@@ -108,12 +110,13 @@ namespace Clover
         public Action OnSelectionChanged;
         string filterQuery = "";
         bool menuOpen;
-        public bool IsInteracting { get { return dragging || bandSelecting || menuOpen; } }
-        bool TransferPending { get { return owner != null && owner.DeskTransferPending; } }
+        bool deletePending;
+        public bool IsInteracting { get { return dragging || bandSelecting || menuOpen || deletePending; } }
+        bool TransferPending { get { return deletePending || desks.IsReadOnly || (owner != null && owner.DeskTransferPending); } }
         FileSystemWatcher folderWatcher;
         string watchedFolder;
         bool reloadQueued;
-        bool disposed;
+        volatile bool disposed;
         Dictionary<string, Point> layoutUndo;
 
         /// <summary>
@@ -168,7 +171,16 @@ namespace Clover
 
                 try
                 {
-                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    if (!Directory.Exists(dir))
+                    {
+                        if (desks.IsReadOnly || (owner != null && owner.DeskTransferPending))
+                        {
+                            canvas.Children.Clear(); items.Clear(); selected.Clear();
+                            currentItem = rangeAnchor = null; deskName = name;
+                            return;
+                        }
+                        Directory.CreateDirectory(dir);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -458,18 +470,38 @@ namespace Clover
             sp.VerticalAlignment = VerticalAlignment.Center;
 
             // 图标
+            Grid iconSlot = new Grid { Width = IconSize, Height = IconSize, IsHitTestVisible = false };
+            iconSlot.Children.Add(FilesTabView.MakeFileOutline(it.IsFolder));
             Image img = new Image();
             img.Width = IconSize;
             img.Height = IconSize;
             img.Stretch = Stretch.Uniform;
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            img.Visibility = Visibility.Collapsed;
+            iconSlot.Children.Add(img);
+            WeakReference page = new WeakReference(this), target = new WeakReference(iconSlot), itemTarget = new WeakReference(it);
+            var iconDispatcher = canvas.Dispatcher;
+            Action<ImageSource> complete = delegate(ImageSource source)
+            {
+                if (source == null || iconDispatcher.HasShutdownStarted) return;
+                iconDispatcher.BeginInvoke(new Action(delegate
+                {
+                    DesktopView view = page.Target as DesktopView;
+                    Grid slot = target.Target as Grid;
+                    Item currentItem = itemTarget.Target as Item;
+                    if (view == null || view.disposed || slot == null || currentItem == null || !view.items.Contains(currentItem)) return;
+                    Image image = (Image)slot.Children[1];
+                    image.Source = source; image.Visibility = Visibility.Visible;
+                    slot.Children[0].Visibility = Visibility.Collapsed;
+                }), DispatcherPriority.Background);
+            };
             try
             {
-                ImageSource src = AppIcons.Get(it.FullPath);
-                if (src != null) img.Source = src;
+                if (it.IsFolder) FileListIcons.GetAsync(FileListIcons.Key("", true), complete);
+                else AppIcons.GetAsync(it.FullPath, complete);
             }
             catch { }
-            sp.Children.Add(img);
+            sp.Children.Add(iconSlot);
 
             // 名称（最多两行，超出省略）
             TextBlock name = Ui.T(it.Name, 11, Ui.Fg);
@@ -503,12 +535,20 @@ namespace Clover
                 canvas.MouseLeftButtonDown += OnCanvasDown;
                 canvas.MouseMove += OnCanvasMove;
                 canvas.MouseLeftButtonUp += OnCanvasUp;
+                canvas.LostMouseCapture += OnCaptureLost;
 
                 canvas.MouseRightButtonUp += OnCanvasRightUp;
 
                 canvas.PreviewKeyDown += OnKey;
             }
             catch (Exception ex) { Ui.LogError(ex, "挂接桌面视图输入"); }
+        }
+
+        void OnCaptureLost(object sender, MouseEventArgs e)
+        {
+            if (canvas.IsMouseCaptured) return;
+            if (dragging && !dragOutStarted) { ClearDragPreview(); ResetDragState(); }
+            if (bandSelecting) { bandSelecting = false; HideBand(); }
         }
 
         void OnCanvasDown(object s, MouseButtonEventArgs e)
@@ -578,7 +618,7 @@ namespace Clover
                 if (shift) SelectRange(hit);
                 else if (ctrl2) ToggleSelect(hit);
                 else if (!hit.IsSelected) SelectOnly(hit);
-                else { currentItem = rangeAnchor = hit; }
+                else { currentItem = rangeAnchor = hit; deferredSelectOnly = true; }
 
                 dragging = true;
                 dragMoved = false;
@@ -744,6 +784,7 @@ namespace Clover
             dragPreviewDx = 0;
             dragPreviewDy = 0;
             dragAnchor = null;
+            deferredSelectOnly = false;
             dragOrigins.Clear();
         }
 
@@ -981,6 +1022,7 @@ namespace Clover
                     }
                     else if (dragAnchor != null && !dragMoved)
                     {
+                        if (deferredSelectOnly) SelectOnly(dragAnchor);
                         // 单击（没拖动）—— 保留选择，不执行额外动作。
                         //
                         // 双击由 WPF 的 MouseLeftButtonDown 的 ClickCount==2
@@ -1112,8 +1154,15 @@ namespace Clover
             if (extend)
             {
                 if (!IsVisibleItem(rangeAnchor)) rangeAnchor = anchor ?? next;
-                if (anchor != null) SetSelected(anchor, true);
-                SetSelected(next, true);
+                if (keyboardRange.Count == 0 || !ReferenceEquals(keyboardRange[keyboardRange.Count - 1], anchor))
+                {
+                    keyboardRange.Clear();
+                    if (anchor != null) keyboardRange.Add(anchor);
+                }
+                int previous = keyboardRange.IndexOf(next);
+                if (previous >= 0) keyboardRange.RemoveRange(previous + 1, keyboardRange.Count - previous - 1);
+                else keyboardRange.Add(next);
+                foreach (Item item in items) SetSelected(item, keyboardRange.Contains(item));
                 currentItem = next;
             }
             else SelectOnly(next);
@@ -1142,6 +1191,7 @@ namespace Clover
 
         void ClearSelection()
         {
+            keyboardRange.Clear();
             InvalidateItemMenu();
             currentItem = rangeAnchor = null;
             foreach (Item it in items) SetSelected(it, false);
@@ -1156,12 +1206,14 @@ namespace Clover
 
         void SelectOnly(Item one)
         {
+            keyboardRange.Clear();
             foreach (Item it in items) SetSelected(it, ReferenceEquals(it, one));
             currentItem = rangeAnchor = one;
         }
 
         void ToggleSelect(Item one)
         {
+            keyboardRange.Clear();
             SetSelected(one, !one.IsSelected);
             currentItem = one;
             rangeAnchor = one;
@@ -1169,6 +1221,7 @@ namespace Clover
 
         void SelectRange(Item to)
         {
+            keyboardRange.Clear();
             try
             {
                 int a = IsVisibleItem(rangeAnchor) ? items.IndexOf(rangeAnchor)
@@ -1277,6 +1330,7 @@ namespace Clover
 
         void ShowBlankMenu(bool keyboard = false)
         {
+            if (TransferPending) return;
             try
             {
                 InvalidateItemMenu();
@@ -1502,6 +1556,7 @@ namespace Clover
                 FileOps.OpResult r = FileOps.Rename(it.FullPath, nn, null);
                 if (r != null && !r.Ok)
                 {
+                    if (r.Items.Count > 0) Load(deskName);
                     MessageBox.Show(owner, r.Message, AppBrand.Text("四叶草 · 重命名"),
                         MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
@@ -1520,11 +1575,15 @@ namespace Clover
             catch (Exception ex) { Ui.LogError(ex, "重命名桌面项目"); }
         }
 
-        void DeleteSelected()
+        async void DeleteSelected()
         {
+            if (TransferPending || disposed || ErrorLog.ShuttingDown) return;
+            deletePending = true;
+            if (owner != null) owner.DeskTransferPending = true;
             try
             {
-                if (TransferPending) return;
+                if (OnSelectionChanged != null) OnSelectionChanged();
+                string originalDesk = deskName;
                 List<string> targets = SelectedPaths();
                 if (targets.Count == 0) return;
 
@@ -1534,8 +1593,16 @@ namespace Clover
 
                 if (!TextPromptDialog.Confirm(owner, "删除", msg, "删除", true)) return;
 
-                FileOps.OpResult r = FileOps.Delete(targets, null,
-                    new System.Windows.Interop.WindowInteropHelper(owner).Handle);
+                if (disposed || ErrorLog.ShuttingDown) return;
+                IntPtr handle = owner == null ? IntPtr.Zero
+                    : new System.Windows.Interop.WindowInteropHelper(owner).Handle;
+                FileOps.OpResult r = await FileOps.DeleteAsync(targets, null, handle, false,
+                    delegate { return disposed || ErrorLog.ShuttingDown; });
+                if (disposed || ErrorLog.ShuttingDown) return;
+
+                // Don't reload or interrupt a different desk opened while Shell was busy.
+                if (!string.Equals(originalDesk, deskName, StringComparison.OrdinalIgnoreCase)) return;
+                Load(deskName);
 
                 if (r != null && !r.Ok)
                 {
@@ -1544,9 +1611,14 @@ namespace Clover
                     return;
                 }
 
-                Load(deskName);
             }
             catch (Exception ex) { Ui.LogError(ex, "删除桌面项目"); }
+            finally
+            {
+                deletePending = false;
+                if (owner != null) owner.DeskTransferPending = false;
+                if (!disposed && !ErrorLog.ShuttingDown && OnSelectionChanged != null) OnSelectionChanged();
+            }
         }
 
         /// <summary>

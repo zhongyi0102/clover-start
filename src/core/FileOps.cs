@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace Clover
 {
@@ -58,6 +60,25 @@ namespace Clover
             DriveType GetDriveType(string volumeRoot);
         }
 
+        public enum ItemOutcome { Succeeded, Failed, Canceled, Unconfirmed }
+        public class ItemResult
+        {
+            public string Path;
+            public ItemOutcome Outcome;
+            public string Message;
+            public int ErrorCode;
+            public RecycleReceipt Receipt;
+        }
+        // Optional richer contract; existing filesystem adapters remain compatible.
+        public interface IRecycleResults
+        {
+            List<ItemResult> RecycleWithResults(List<string> paths, IntPtr hwnd);
+        }
+        public interface IElevatedRecycleResults
+        {
+            List<ItemResult> RecycleElevatedWithResults(List<string> paths, IntPtr hwnd);
+        }
+
         /// <summary>当前使用的实现。测试替换它。</summary>
         public static IFileSystem Fs = new RealFileSystem();
 
@@ -66,6 +87,19 @@ namespace Clover
 
         /// <summary>日志文件路径（由 Init 设置）。</summary>
         static string logPath;
+        static readonly object logGate = new object();
+        internal static bool CancellationRequested
+        {
+            get { return FileOperationLifetime.CancellationRequested; }
+        }
+
+        /// <summary>停止接受新批次；已提交的 Shell 操作协作式取消并保留回执。</summary>
+        public static void RequestShutdown() { FileOperationLifetime.RequestShutdown(); }
+
+        public static bool WaitForPending(int milliseconds)
+        {
+            return FileOperationLifetime.WaitForPending(milliseconds);
+        }
 
         /// <summary>日志最多保留多少条。</summary>
         public const int MaxLogEntries = 1000;
@@ -73,13 +107,16 @@ namespace Clover
         /// <summary>初始化（设置日志路径）。</summary>
         public static void Init(string baseDir)
         {
-            try
+            lock (logGate)
             {
-                logPath = string.IsNullOrEmpty(baseDir)
-                    ? null
-                    : Path.Combine(baseDir, "config", "file-ops-log.json");
+                try
+                {
+                    logPath = string.IsNullOrEmpty(baseDir)
+                        ? null
+                        : Path.Combine(baseDir, "config", "file-ops-log.json");
+                }
+                catch { logPath = null; }
             }
-            catch { logPath = null; }
         }
 
         // ========== 结果类型 ==========
@@ -113,6 +150,9 @@ namespace Clover
             Failed,
             /// <summary>参数非法。</summary>
             Invalid,
+            Partial,
+            Canceled,
+            Unconfirmed,
         }
 
         /// <summary>一次操作的结果。</summary>
@@ -125,6 +165,7 @@ namespace Clover
             public string Path = "";
             /// <summary>成功处理的条数（批量删除/粘贴）。</summary>
             public int Count;
+            public List<ItemResult> Items = new List<ItemResult>();
 
             public bool Ok { get { return Status == OpStatus.Ok; } }
 
@@ -327,8 +368,43 @@ namespace Clover
         /// </summary>
         public static OpResult Delete(List<string> paths, string sourceRoot, IntPtr hwnd)
         {
+            return DeleteCore(paths, sourceRoot, hwnd, false);
+        }
+
+        /// <summary>
+        /// 通过 Shell 的按需提权界面移到回收站。仅应传入普通删除中明确返回
+        /// Access Denied 的项目；不会降级为永久删除，也不会在结果不明时重试。
+        /// </summary>
+        public static OpResult DeleteElevated(List<string> paths, string sourceRoot, IntPtr hwnd)
+        {
+            return DeleteCore(paths, sourceRoot, hwnd, true);
+        }
+
+        /// <summary>整批预检、Shell 和日志都在专用 STA 执行；调用方不用阻塞 UI。</summary>
+        public static async Task<OpResult> DeleteAsync(List<string> paths, string sourceRoot, IntPtr hwnd,
+            bool elevated = false, Func<bool> canceled = null)
+        {
+            List<string> snapshot = paths == null ? null : new List<string>(paths);
             try
             {
+                return await FileOperationLifetime.RunStaAsync("回收 " + (snapshot == null ? "" : string.Join("|", snapshot.ToArray())), delegate
+                {
+                    return DeleteCore(snapshot, sourceRoot, hwnd, elevated);
+                }, canceled).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { return OpResult.Fail(OpStatus.Canceled, "文件操作已停止，未提交到系统"); }
+            catch (Exception ex)
+            {
+                return OpResult.Fail(OpStatus.Failed, "无法启动文件操作：" + ex.Message);
+            }
+        }
+
+        static OpResult DeleteCore(List<string> paths, string sourceRoot, IntPtr hwnd, bool elevated)
+        {
+            FileOperationLifetime.Scope scope = null;
+            try
+            {
+                scope = FileOperationLifetime.Enter("回收 " + (paths == null ? "" : string.Join("|", paths.ToArray())));
                 if (paths == null || paths.Count == 0)
                     return OpResult.Fail(OpStatus.Invalid, "没有选中任何项目");
 
@@ -339,6 +415,8 @@ namespace Clover
 
                 foreach (string raw in paths)
                 {
+                    if (CancellationRequested)
+                        return OpResult.Fail(OpStatus.Canceled, "文件操作已取消，未提交到系统");
                     string p;
                     if (!TryNormalize(raw, out p))
                         return OpResult.Fail(OpStatus.Invalid, "路径无效：" + raw);
@@ -374,22 +452,87 @@ namespace Clover
                     norm.Add(p);
                 }
 
-                string err;
-                if (!Fs.DeleteToRecycleBin(norm, hwnd, out err))
+                if (CancellationRequested)
+                    return OpResult.Fail(OpStatus.Canceled, "文件操作已取消，未提交到系统");
+                List<ItemResult> outcomes;
+                if (elevated)
                 {
-                    Log("delete", string.Join("|", norm.ToArray()), "failed", err);
-                    return OpResult.Fail(OpStatus.Failed, "删除失败：" + err);
+                    IElevatedRecycleResults elevatedFs = Fs as IElevatedRecycleResults;
+                    if (elevatedFs == null)
+                        return OpResult.Fail(OpStatus.Failed, "当前文件操作实现不支持提权回收");
+                    outcomes = elevatedFs.RecycleElevatedWithResults(norm, hwnd);
                 }
-
-                Log("delete", string.Join("|", norm.ToArray()), "ok", norm.Count + " 项");
-                return OpResult.Success(null, norm.Count);
+                else
+                {
+                    IRecycleResults detailed = Fs as IRecycleResults;
+                    if (detailed != null) outcomes = detailed.RecycleWithResults(norm, hwnd);
+                    else
+                    {
+                        string err;
+                        bool ok = Fs.DeleteToRecycleBin(norm, hwnd, out err);
+                        outcomes = new List<ItemResult>();
+                        foreach (string path in norm)
+                            outcomes.Add(new ItemResult { Path = path, Outcome = ok ? ItemOutcome.Succeeded
+                                : Fs.PathExists(path) ? ItemOutcome.Failed : ItemOutcome.Unconfirmed, Message = err });
+                    }
+                }
+                OpResult result = ReconcileDelete(norm, outcomes);
+                if (!result.Ok) scope.Fail();
+                return result;
             }
+            catch (OperationCanceledException) { return OpResult.Fail(OpStatus.Canceled, "文件操作已停止，未提交到系统"); }
             catch (Exception ex)
             {
+                if (scope != null) scope.Fail();
                 Log("delete", paths == null ? "" : string.Join("|", paths.ToArray()),
                     "failed", ex.Message);
                 return OpResult.Fail(OpStatus.Failed, "删除失败：" + ex.Message);
             }
+            finally { if (scope != null) scope.Dispose(); }
+        }
+
+        internal static OpResult ReconcileDelete(List<string> requested, List<ItemResult> reported)
+        {
+            OpResult result = new OpResult();
+            int failed = 0, canceled = 0, unknown = 0;
+            string detail = null;
+            List<object> logs = new List<object>();
+            foreach (string path in requested)
+            {
+                ItemResult match = null;
+                if (reported != null) foreach (ItemResult item in reported)
+                {
+                    if (item == null || !string.Equals(path, item.Path, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (match != null) { match = null; break; } // Ambiguous duplicate report is not proof.
+                    match = item;
+                }
+                ItemResult outcome = new ItemResult { Path = path,
+                    Outcome = match == null ? ItemOutcome.Unconfirmed : match.Outcome,
+                    Message = match == null ? "没有逐项确认结果" : match.Message,
+                    ErrorCode = match == null ? 0 : match.ErrorCode,
+                    Receipt = match == null ? null : match.Receipt };
+                result.Items.Add(outcome);
+                if (outcome.Outcome == ItemOutcome.Succeeded) result.Count++;
+                else if (outcome.Outcome == ItemOutcome.Canceled) canceled++;
+                else if (outcome.Outcome == ItemOutcome.Failed) failed++;
+                else unknown++;
+                if (detail == null && !string.IsNullOrEmpty(outcome.Message)) detail = outcome.Message;
+                logs.Add(LogEntry("delete", path, outcome.Outcome.ToString().ToLowerInvariant(), outcome.Message));
+            }
+            LogBatch(logs);
+            result.Status = result.Count == requested.Count ? OpStatus.Ok : result.Count > 0 ? OpStatus.Partial
+                : unknown > 0 ? OpStatus.Unconfirmed : canceled > 0 ? OpStatus.Canceled : OpStatus.Failed;
+            result.Message = "已移到回收站 " + result.Count + " 项，失败 " + failed + " 项，取消 " + canceled
+                + " 项，未确认 " + unknown + " 项。" + (detail == null ? "" : "\r\n" + detail)
+                + (unknown > 0 ? "\r\n未确认项目不会加入撤销，请检查原位置和回收站。" : "");
+            return result;
+        }
+
+        public static bool IsAccessDenied(ItemResult result)
+        {
+            if (result == null || result.Outcome != ItemOutcome.Failed) return false;
+            uint error = unchecked((uint)result.ErrorCode);
+            return error == 0x80070005u || error == 0x80030005u;
         }
 
         // ========== 剪切 / 粘贴 ==========
@@ -454,8 +597,10 @@ namespace Clover
         /// </summary>
         public static OpResult Paste(List<string> paths, string destDir, IntPtr hwnd)
         {
+            FileOperationLifetime.Scope scope = null;
             try
             {
+                scope = FileOperationLifetime.Enter("粘贴移动 → " + destDir);
                 if (paths == null || paths.Count == 0)
                     return OpResult.Fail(OpStatus.Invalid, "剪贴板里没有可粘贴的项目");
 
@@ -532,6 +677,7 @@ namespace Clover
                 int done = 0;
                 foreach (string[] pair in plan)
                 {
+                    if (CancellationRequested) return OpResult.Fail(OpStatus.Canceled, "移动已停止，未完成项保留原处（已完成 " + done + " 项）");
                     string src = pair[0], dst = pair[1];
                     string err;
 
@@ -562,9 +708,11 @@ namespace Clover
             }
             catch (Exception ex)
             {
+                if (scope != null) scope.Fail();
                 Log("paste", destDir, "failed", ex.Message);
                 return OpResult.Fail(OpStatus.Failed, "粘贴失败：" + ex.Message);
             }
+            finally { if (scope != null) scope.Dispose(); }
         }
 
         // ========== 新建文件夹 ==========
@@ -921,31 +1069,45 @@ namespace Clover
         /// </summary>
         static void Log(string op, string path, string result, string detail)
         {
+            LogBatch(new List<object> { LogEntry(op, path, result, detail) });
+        }
+
+        static object LogEntry(string op, string path, string result, string detail)
+        {
+            Dictionary<string, object> entry = new Dictionary<string, object>();
+            entry["time"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            entry["op"] = op ?? "";
+            entry["path"] = path ?? "";
+            entry["result"] = result ?? "";
+            if (!string.IsNullOrEmpty(detail)) entry["detail"] = detail;
+            return entry;
+        }
+
+        internal static Action<int> LogBatchWritten = delegate { };
+        static void LogBatch(List<object> batch)
+        {
             try
             {
-                if (string.IsNullOrEmpty(logPath)) return;
-
-                List<object> entries = ReadLogEntries();
-
-                Dictionary<string, object> e = new Dictionary<string, object>();
-                e["time"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                e["op"] = op ?? "";
-                e["path"] = path ?? "";
-                e["result"] = result ?? "";
-                if (!string.IsNullOrEmpty(detail)) e["detail"] = detail;
-                entries.Add(e);
+                lock (logGate)
+                {
+                    if (string.IsNullOrEmpty(logPath) || batch == null || batch.Count == 0) return;
+                    List<object> entries = ReadLogEntries();
+                    entries.AddRange(batch);
 
                 // 超过上限 → 裁剪最旧的
-                if (entries.Count > MaxLogEntries)
-                    entries.RemoveRange(0, entries.Count - MaxLogEntries);
+                    if (entries.Count > MaxLogEntries)
+                        entries.RemoveRange(0, entries.Count - MaxLogEntries);
 
-                Dictionary<string, object> root = new Dictionary<string, object>();
-                root["ops"] = entries;
+                    Dictionary<string, object> root = new Dictionary<string, object>();
+                    root["ops"] = entries;
 
-                System.Web.Script.Serialization.JavaScriptSerializer ser =
-                    new System.Web.Script.Serialization.JavaScriptSerializer();
-                ser.MaxJsonLength = int.MaxValue;
-                JsonIO.WriteAtomic(logPath, ser.Serialize(root));
+                    System.Web.Script.Serialization.JavaScriptSerializer ser =
+                        new System.Web.Script.Serialization.JavaScriptSerializer();
+                    ser.MaxJsonLength = int.MaxValue;
+                    JsonIO.WriteResult written = JsonIO.WriteAtomic(logPath, ser.Serialize(root));
+                    if (!written.Success) Warn("写 file-ops-log.json 失败: " + written.ErrorMessage);
+                    try { LogBatchWritten(batch.Count); } catch { }
+                }
             }
             catch (Exception ex)
             {
@@ -986,16 +1148,98 @@ namespace Clover
         /// <summary>读日志条目数（测试用）。</summary>
         public static int LogCount()
         {
-            try { return ReadLogEntries().Count; }
+            try { lock (logGate) return ReadLogEntries().Count; }
             catch { return 0; }
         }
 
         // ========== 真实实现 ==========
 
         /// <summary>真实的系统调用实现（生产用）。</summary>
-        public class RealFileSystem : IFileSystem
+        public class RealFileSystem : IFileSystem, IRecycleResults, IElevatedRecycleResults
         {
+            public List<ItemResult> RecycleWithResults(List<string> paths, IntPtr hwnd)
+            {
+                if (paths == null || paths.Count == 0) return new List<ItemResult>();
+                ShellFileOperation.RecycleBatch batch = ShellFileOperation.Recycle(paths, hwnd);
+                if (!batch.Unavailable) return batch.Items;
+
+                // Compatibility fallback only when IFileOperation failed before
+                // PerformOperations. Never repeat an operation after it may have run.
+                if (CancellationRequested)
+                {
+                    List<ItemResult> canceled = new List<ItemResult>();
+                    foreach (string path in paths) canceled.Add(new ItemResult { Path = path,
+                        Outcome = ItemOutcome.Canceled, Message = "操作已取消，未执行兼容回收" });
+                    return canceled;
+                }
+                return LegacyRecycleWithResults(paths, hwnd, batch.Error);
+            }
+
+            public List<ItemResult> RecycleElevatedWithResults(List<string> paths, IntPtr hwnd)
+            {
+                if (paths == null || paths.Count == 0) return new List<ItemResult>();
+                ShellFileOperation.RecycleBatch batch = ShellFileOperation.Recycle(paths, hwnd, true);
+                if (!batch.Unavailable) return batch.Items;
+
+                // 提权路径绝不回退到 SHFileOperation 或 cmd 永久删除。COM 在执行前
+                // 不可用时，逐项明确失败；一旦 PerformOperations 开始也不会重试。
+                List<ItemResult> failed = new List<ItemResult>();
+                foreach (string path in paths)
+                    failed.Add(new ItemResult { Path = path, Outcome = ItemOutcome.Failed,
+                        Message = string.IsNullOrEmpty(batch.Error) ? "无法启动提权回收操作" : batch.Error });
+                return failed;
+            }
+
+            List<ItemResult> LegacyRecycleWithResults(List<string> paths, IntPtr hwnd, string reason)
+            {
+                DateTime start = DateTime.UtcNow;
+                string error;
+                bool ok = LegacyDeleteToRecycleBin(paths, hwnd, out error);
+                List<RecycleReceipt> receipts = RecycleReceipt.Capture(paths, start, DateTime.UtcNow);
+                List<ItemResult> result = new List<ItemResult>();
+                foreach (string path in paths)
+                {
+                    // SHFileOperation provides no per-item receipt on failure. A vanished
+                    // source is NOT evidence of recycling; never grant it an undo entry.
+                    bool exists = PathExists(path);
+                    RecycleReceipt receipt = receipts.Find(r => RecycleReceipt.SamePath(r.OriginalPath, path));
+                    result.Add(new ItemResult { Path = path, Receipt = receipt, Outcome = ok && receipt != null ? ItemOutcome.Succeeded
+                        : !exists ? ItemOutcome.Unconfirmed : error == "操作被取消" ? ItemOutcome.Canceled
+                        : ItemOutcome.Failed, Message = error ?? reason });
+                }
+                return result;
+            }
+
             public bool DeleteToRecycleBin(List<string> paths, IntPtr hwnd, out string error)
+            {
+                error = null;
+                try
+                {
+                    if (paths == null || paths.Count == 0) return true;
+
+                    List<ItemResult> results = RecycleWithResults(paths, hwnd);
+                    if (results.Count != paths.Count)
+                    {
+                        error = "没有取得完整的逐项回收结果";
+                        return false;
+                    }
+                    foreach (ItemResult result in results)
+                    {
+                        if (result != null && result.Outcome == ItemOutcome.Succeeded) continue;
+                        error = result == null ? "没有取得逐项回收结果"
+                            : string.IsNullOrEmpty(result.Message) ? "回收未完成" : result.Message;
+                        return false;
+                    }
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+
+            bool LegacyDeleteToRecycleBin(List<string> paths, IntPtr hwnd, out string error)
             {
                 error = null;
                 try
@@ -1055,8 +1299,31 @@ namespace Clover
                 error = null;
                 try
                 {
-                    // 交给系统文件操作（SHFileOperation FO_MOVE）
-                    // 不自己复制再删除：那样中断会留下半成品，而且丢时间戳/属性
+                    // IFileOperation preserves Shell move semantics and provides an
+                    // actual per-item completion HRESULT through the progress sink.
+                    ShellFileOperation.MoveResult move = ShellFileOperation.Move(src, dst, hwnd);
+                    if (!move.Unavailable)
+                    {
+                        error = move.Error;
+                        return move.Success;
+                    }
+
+                    // Compatibility fallback is allowed only before the COM operation
+                    // reached PerformOperations.
+                    return LegacyMoveAcrossVolume(src, dst, hwnd, out error);
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
+            }
+
+            bool LegacyMoveAcrossVolume(string src, string dst, IntPtr hwnd, out string error)
+            {
+                error = null;
+                try
+                {
                     SHFILEOPSTRUCT op = new SHFILEOPSTRUCT();
                     op.hwnd = hwnd;
                     op.wFunc = FO_MOVE;

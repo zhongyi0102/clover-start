@@ -44,6 +44,8 @@ namespace Clover
                 TestCorrupt();
                 TestMultiWindow();
                 TestMissingField();
+                TestPhysicalGeometry();
+                TestNativeRestorePlacement();
             }
             catch (Exception ex)
             {
@@ -65,6 +67,70 @@ namespace Clover
                 "wp-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             Directory.CreateDirectory(Path.Combine(d, "config"));
             return d;
+        }
+
+        static void TestNativeRestorePlacement()
+        {
+            Native.RECT monitor = new Native.RECT { Left = -2560, Top = -180, Right = 0, Bottom = 1260 };
+            Native.RECT work = new Native.RECT { Left = -2520, Top = -130, Right = 0, Bottom = 1260 };
+            Native.RECT normal = new Native.RECT { Left = -2200, Top = 20, Right = -1300, Bottom = 820 };
+            Native.RECT screen = Native.PlacementToScreen(normal, monitor, work, false);
+            Check(screen.Left == -2160 && screen.Top == 70 && screen.Right == -1260,
+                "原生还原框从工作区转为屏幕坐标，包含负坐标与左上任务栏");
+            Check(Native.PlacementToScreen(normal, monitor, work, true).Left == normal.Left,
+                "工具窗口还原框已经是屏幕坐标，不重复偏移");
+            string root = NewRoot();
+            Window window = MakeWindow(580, 500, 420, 400);
+            try
+            {
+                window.Show(); window.UpdateLayout();
+                IntPtr handle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+                Native.RECT before;
+                Check(Native.GetRestoreRectPhysical(handle, out before), "真实WPF窗口可读取原生还原矩形");
+                window.WindowState = WindowState.Maximized; window.UpdateLayout();
+                WindowPos.Save(root, WindowPos.Settings, window);
+                var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+                var records = serializer.Deserialize<System.Collections.Generic.Dictionary<string, object>>(File.ReadAllText(FileOf(root)));
+                var record = (System.Collections.Generic.Dictionary<string, object>)records[WindowPos.Settings];
+                Native.RECT actual;
+                Check(Native.GetRestoreRectPhysical(handle, out actual)
+                    && Math.Abs(Convert.ToDouble(record["physicalLeft"]) - actual.Left) <= 1
+                    && Math.Abs(Convert.ToDouble(record["physicalWidth"]) - (actual.Right - actual.Left)) <= 1,
+                    "最大化保存使用Win32实际还原框，不用当前DPI乘WPF位置");
+                Check(record.ContainsKey("pixelScale"), "物理尺寸记录携带缩放以保持逻辑大小");
+                // Synthetic saved DPI is deliberately different from this window's actual DPI.
+                double systemScale = Native.GetDpiForSystem() / 96.0;
+                record["physicalWidth"] = 580 * systemScale * 2;
+                record["physicalHeight"] = 500 * systemScale * 2;
+                record["pixelScale"] = systemScale * 2;
+                record["maximized"] = false;
+                File.WriteAllText(FileOf(root), serializer.Serialize(records));
+                Window restored = MakeWindow(420, 400, 420, 400);
+                Check(WindowPos.Restore(root, WindowPos.Settings, restored)
+                    && Math.Abs(restored.Width - 580) < 1 && Math.Abs(restored.Height - 500) < 1,
+                    "缩放变化后保留逻辑窗口大小，而非照搬旧屏像素尺寸");
+                restored.Close();
+            }
+            finally { window.Close(); Directory.Delete(root, true); }
+        }
+
+        static void TestPhysicalGeometry()
+        {
+            Rect work = new Rect(-2560, -180, 2560, 1400);
+            Rect original = new Rect(-2200, 20, 900, 800);
+            Check(WindowPos.FitPhysical(original, work) == original, "负坐标副屏保留原位置");
+            Rect adjusted = WindowPos.FitPhysical(new Rect(-100, 1100, 900, 800), work);
+            Check(work.Contains(adjusted), "副屏边缘标题栏和底部操作完整可达");
+            Rect large = WindowPos.FitPhysical(new Rect(-3000, -500, 4000, 2400), work);
+            Check(large == work, "超大窗口适配当前屏幕工作区");
+            Rect disconnected = WindowPos.FitPhysical(original, new Rect(0, 0, 1920, 1040));
+            Check(disconnected.Left == 0 && disconnected.Top == 20, "断开副屏后夹回剩余屏幕");
+            foreach (double scale in new double[] { 1, 1.25, 1.5, 2 })
+            {
+                Rect pixels = new Rect(-2000, 100, 580 * scale, 640 * scale);
+                Rect fitted = WindowPos.FitPhysical(pixels, work);
+                Check(work.Contains(fitted) && fitted.Left < 0, "统一物理像素几何适配缩放 " + scale);
+            }
         }
 
         static string FileOf(string root)
@@ -105,6 +171,7 @@ namespace Clover
                 Check(json.IndexOf("settings", StringComparison.Ordinal) >= 0, "★文件含 settings 键");
                 Check(json.IndexOf("left", StringComparison.Ordinal) >= 0, "含 left");
                 Check(json.IndexOf("maximized", StringComparison.Ordinal) >= 0, "含 maximized");
+                Check(json.Contains("physicalLeft") && json.Contains("physicalWidth"), "新位置记录保存物理像素并保留旧DIP字段");
 
                 // 换一个新窗口读回
                 Window b = MakeWindow(300, 300, 420, 400);

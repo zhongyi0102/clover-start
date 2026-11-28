@@ -34,7 +34,7 @@ namespace Clover
             /// <summary>目标内容与现有文件相同，因此没有触碰磁盘。</summary>
             public bool Unchanged;
             public string Path;
-            public bool UsedCopyFallback;
+            public bool UsedCopyFallback = false;
             public Exception Error;
 
             public string ErrorMessage
@@ -55,58 +55,59 @@ namespace Clover
         static readonly object backupGate = new object();
         static string lastBackupDay;
 
-        public static WriteResult WriteAtomic(string path, string text)
+        static readonly Dictionary<string, object> pathGates = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        internal static object GateFor(string path)
         {
-            WriteResult result = new WriteResult();
-            result.Path = path;
-            string tmp = string.IsNullOrEmpty(path) ? null : path + ".tmp";
+            string key = Path.GetFullPath(path);
+            lock (pathGates)
+            {
+                object gate;
+                if (!pathGates.TryGetValue(key, out gate)) pathGates[key] = gate = new object();
+                return gate;
+            }
+        }
+
+        /// <summary>Safety journals require flush + atomic publication, never overwrite fallback.</summary>
+        public static WriteResult WriteAtomicStrict(string path, string text)
+        {
+            try { lock (GateFor(path)) return WriteStrictLocked(path, text); }
+            catch (Exception ex) { return new WriteResult { Path = path, Error = ex }; }
+        }
+
+        static WriteResult WriteStrictLocked(string path, string text)
+        {
+            WriteResult result = new WriteResult { Path = path };
+            string temp = null;
             try
             {
-                if (string.IsNullOrWhiteSpace(path))
-                    throw new ArgumentException("写入路径不能为空", "path");
-
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                File.WriteAllText(tmp, text ?? "", new UTF8Encoding(false));
-
-                if (!File.Exists(path))
-                {
-                    File.Move(tmp, path);
-                    BackupDaily(path);
-                    result.Success = true;
-                    return result;
-                }
-
-                try
-                {
-                    File.Replace(tmp, path, path + ".bak", true);
-                }
-                catch
-                {
-                    try { File.Delete(path + ".bak"); } catch { }
-                    try
-                    {
-                        File.Replace(tmp, path, path + ".bak", true);
-                    }
-                    catch
-                    {
-                        File.Copy(tmp, path, true);
-                        result.UsedCopyFallback = true;
-                        try { File.Delete(tmp); } catch { }
-                    }
-                }
-
-                BackupDaily(path);
+                string directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                temp = path + ".journal-" + Guid.NewGuid().ToString("N");
+                byte[] bytes = new UTF8Encoding(false).GetBytes(text ?? "");
+                using (FileStream stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
+                if (File.Exists(path)) File.Replace(temp, path, path + ".bak", true);
+                else File.Move(temp, path);
                 result.Success = true;
             }
-            catch (Exception ex)
-            {
-                result.Error = ex;
-                try { if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp)) File.Delete(tmp); } catch { }
-                try { Warn("保存 JSON 失败: " + path + " -> " + result.ErrorMessage); } catch { }
-            }
+            catch (Exception ex) { result.Error = ex; }
+            finally { try { if (temp != null && File.Exists(temp)) File.Delete(temp); } catch { } }
             return result;
+        }
+
+        public static WriteResult WriteAtomic(string path, string text)
+        {
+            try
+            {
+                lock (GateFor(path))
+                {
+                    WriteResult result = WriteStrictLocked(path, text);
+                    if (result.Success) BackupDaily(path);
+                    else try { Warn("保存 JSON 失败: " + path + " -> " + result.ErrorMessage); } catch { }
+                    return result;
+                }
+            }
+            catch (Exception ex) { return new WriteResult { Path = path, Error = ex }; }
         }
 
         /// <summary>
@@ -115,6 +116,12 @@ namespace Clover
         /// 稳定内容；需要忽略时间戳时，应在序列化前移除时间字段。
         /// </summary>
         public static WriteResult WriteAtomicIfChanged(string path, string text)
+        {
+            try { lock (GateFor(path)) return WriteChangedLocked(path, text); }
+            catch (Exception ex) { return new WriteResult { Path = path, Error = ex }; }
+        }
+
+        static WriteResult WriteChangedLocked(string path, string text)
         {
             try
             {

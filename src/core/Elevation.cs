@@ -2,7 +2,6 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
-using System.Text;
 
 namespace Clover
 {
@@ -17,14 +16,6 @@ namespace Clover
     ///   3. **用户点「重试」才触发 UAC** —— 默认焦点在「取消」，防误触。
     ///   4. **用户在 UAC 里点「否」→ Win32Exception 1223（ERROR_CANCELLED）
     ///      → 静默当作取消**，不报错、不弹二次提示。
-    ///
-    /// ── 为什么删除要起子进程 ──
-    ///
-    /// 提权删除不能重启整个启动台（那会丢掉面板状态、还可能重复启动）。
-    /// 改用 `cmd /c` 执行具体删除命令，主进程只等它退出。
-    ///
-    /// **注意：提权删除是永久删除** —— 回收站需要以原用户身份操作，
-    /// 提权后 `SHFileOperation` 进的是管理员回收站或直接永久删。所以提示里必须写明。
     /// </summary>
     public static class Elevation
     {
@@ -142,155 +133,5 @@ namespace Clover
             }
         }
 
-        // ========== 提权删除 ==========
-
-        /// <summary>
-        /// 以管理员身份**永久删除**（不进回收站）。
-        ///
-        /// 起子进程执行 `cmd /c` 删除命令，不重启启动台。
-        /// 路径经过 `QuoteArg` 转义，含空格/中文都能处理。
-        ///
-        /// 返回 true = 子进程退出码 0。
-        /// </summary>
-        public static bool DeleteAsAdmin(string path, out string error)
-        {
-            error = null;
-            try
-            {
-                if (string.IsNullOrEmpty(path))
-                {
-                    error = "路径为空";
-                    return false;
-                }
-
-                bool isDir = Directory.Exists(path);
-                bool isFile = File.Exists(path);
-                if (!isDir && !isFile)
-                {
-                    error = "路径不存在";
-                    return false;
-                }
-
-                // ---- 构造删除命令 ----
-                //
-                // 目录：rd /s /q "path"
-                // 文件：del /f /q "path"
-                //
-                // 为什么用 cmd 而不是直接 Process.Start(path, runas)：
-                //   · 对目录，runas 打开的是资源管理器，不是删除
-                //   · 需要明确执行「删除」这个动作
-                //
-                // ★ 转义：cmd 的引号规则与 .NET 不同。路径里的 " 要处理，
-                //   而且末尾反斜杠 + 引号会破坏转义。用 QuoteCmdArg 处理。
-                string cmd;
-                if (isDir)
-                    cmd = "rd /s /q " + QuoteCmdArg(path);
-                else
-                    cmd = "del /f /q " + QuoteCmdArg(path);
-
-                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe");
-                psi.UseShellExecute = true;
-                psi.Verb = "runas";
-                psi.Arguments = "/c " + cmd;
-                psi.WindowStyle = ProcessWindowStyle.Hidden;
-
-                using (Process p = Process.Start(psi))
-                {
-                    if (p == null)
-                    {
-                        error = "无法启动提权进程";
-                        return false;
-                    }
-                    p.WaitForExit(60000);   // 最多等 60 秒
-
-                    if (!p.HasExited)
-                    {
-                        error = "提权删除超时";
-                        Log("提权删除超时: " + path);
-                        return false;
-                    }
-
-                    int code = p.ExitCode;
-                    if (code != 0)
-                    {
-                        error = "提权删除失败（退出码 " + code + "）";
-                        Log(error + ": " + path);
-                        return false;
-                    }
-                }
-
-                Log("已提权永久删除: " + path);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (IsUserCancelled(ex))
-                {
-                    Log("用户取消了 UAC（删除）: " + path);
-                    error = null;    // 静默，不算失败
-                    return false;
-                }
-                error = ex.Message;
-                Log("提权删除异常: " + path + " -> " + ex.Message);
-                return false;
-            }
-        }
-
-        // ========== 命令行转义 ==========
-
-        /// <summary>
-        /// 把一个路径转成 cmd.exe 能安全接受的形式。
-        ///
-        /// 规则（参照 `CommandLineToArgvW` + cmd 的双层解析）：
-        ///   · 外层加双引号
-        ///   · 内部的 `"` 转成 `\"`
-        ///   · **末尾反斜杠要加倍** —— 否则 `"C:\dir\"` 里的 `\"` 会被当成转义引号，
-        ///     导致路径被截断
-        ///
-        /// 例：
-        ///   `C:\a b\x.txt`      → `"C:\a b\x.txt"`
-        ///   `C:\dir\`           → `"C:\dir\\"`
-        ///   `C:\a"b\x.txt`      → `"C:\a\"b\x.txt"`
-        ///   `D:\中文 目录\`      → `"D:\中文 目录\\"`
-        /// </summary>
-        public static string QuoteCmdArg(string arg)
-        {
-            try
-            {
-                if (arg == null) return "\"\"";
-
-                StringBuilder sb = new StringBuilder();
-                sb.Append('"');
-
-                int backslashes = 0;
-                foreach (char c in arg)
-                {
-                    if (c == '\\')
-                    {
-                        backslashes++;
-                        sb.Append(c);
-                    }
-                    else if (c == '"')
-                    {
-                        // 引号前的反斜杠要加倍，再补一个转义引号
-                        sb.Append('\\', backslashes);
-                        sb.Append("\\\"");
-                        backslashes = 0;
-                    }
-                    else
-                    {
-                        backslashes = 0;
-                        sb.Append(c);
-                    }
-                }
-
-                // 结尾：反斜杠加倍（避免 "C:\dir\" 的 \" 被当转义）
-                if (backslashes > 0) sb.Append('\\', backslashes);
-
-                sb.Append('"');
-                return sb.ToString();
-            }
-            catch { return "\"\""; }
-        }
     }
 }

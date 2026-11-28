@@ -225,7 +225,7 @@ namespace Clover
         public bool CollapseLowValue = false;
 
         /// <summary>
-        /// 旧固定名单仅兼容读写，不再参与显示、分类或搜索排序。
+        /// 人工固定到常用的应用路径，按固定先后排列；不覆盖隐藏与角色过滤。
         /// </summary>
         public List<string> PinnedCommon = new List<string>();
 
@@ -234,7 +234,7 @@ namespace Clover
         ///
         /// 这里不删除 usage.json：启动次数和最近使用时间仍是真实历史。只有当应用
         /// 再次启动、LastUsed 晚于该时间戳时，它才会重新进入「最近常用」。
-        /// 所有常用应用遵守同一规则，无固定例外。
+        /// 固定项独立于该快照，取消固定后重新遵守最近使用规则。
         /// </summary>
         public Dictionary<string, long> CommonDismissed =
             new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -356,6 +356,9 @@ namespace Clover
         }
 
         string path;
+        internal string BaseDirectory { get { return Path.GetDirectoryName(Path.GetDirectoryName(path)); } }
+        internal volatile bool DesktopOperationsSuspended;
+        Dictionary<string, string> savedValues;
 
         /// <summary>
         /// 警告输出钩子。默认接到 ErrorLog（WPF 程序里由 Program 设置），
@@ -366,6 +369,7 @@ namespace Clover
         public static Settings Load(string baseDir)
         {
             Settings s = new Settings();
+            s.savedValues = s.SnapshotValues();
             s.path = Path.Combine(baseDir, "config", "settings.json");
             try
             {
@@ -454,14 +458,24 @@ namespace Clover
             {
                 Warn("读取 settings.json 失败，使用默认设置: " + ex.Message);
             }
+            s.savedValues = s.SnapshotValues();
             return s;
         }
 
         /// <summary>写回 settings.json；保留文件里已有的其它字段，不覆盖别人写的内容。</summary>
         public void Save()
+        { SaveChecked(); }
+
+        public bool SaveChecked(params string[] forceFields)
         {
+            lock (this)
             try
             {
+                Dictionary<string, object> snapshot = Snapshot();
+                JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                Dictionary<string, string> values = SnapshotValues(snapshot);
+                lock (JsonIO.GateFor(path))
+                {
                 Dictionary<string, object> d = new Dictionary<string, object>();
                 // 先读回现有内容，保留未知字段
                 try
@@ -475,6 +489,41 @@ namespace Clover
                     }
                 }
                 catch { }
+
+                foreach (KeyValuePair<string, object> field in snapshot)
+                {
+                    string previous;
+                    // A second loaded instance must not overwrite fields it never changed.
+                    if (field.Key == "filesSource" || Array.IndexOf(forceFields ?? new string[0], field.Key) >= 0 || !d.ContainsKey(field.Key) || savedValues == null || !savedValues.TryGetValue(field.Key, out previous)
+                        || previous != values[field.Key]) d[field.Key] = field.Value;
+                }
+                JsonIO.WriteResult result = JsonIO.WriteAtomic(path, ser.Serialize(d));
+                if (!result.Success) { Warn("保存 settings.json 失败: " + result.ErrorMessage); return false; }
+                savedValues = values;
+                return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Warn("保存 settings.json 失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        Dictionary<string, string> SnapshotValues()
+        { return SnapshotValues(Snapshot()); }
+
+        static Dictionary<string, string> SnapshotValues(Dictionary<string, object> snapshot)
+        {
+            Dictionary<string, string> values = new Dictionary<string, string>();
+            JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            foreach (KeyValuePair<string, object> pair in snapshot) values[pair.Key] = serializer.Serialize(pair.Value);
+            return values;
+        }
+
+        Dictionary<string, object> Snapshot()
+        {
+                Dictionary<string, object> d = new Dictionary<string, object>();
 
                 d["hideTaskbar"] = HideTaskbar;
                 d["miniTaskbar"] = MiniTaskbar;
@@ -523,13 +572,27 @@ namespace Clover
                 d["desktopRemoved"] = DesktopRemoved;
                 d["desktopPendingAdmin"] = DesktopPendingAdmin;
 
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                JsonIO.WriteAtomic(path, ser.Serialize(d));
-            }
-            catch (Exception ex)
+                Dictionary<string, object> copy = new Dictionary<string, object>();
+                foreach (KeyValuePair<string, object> pair in d) copy[pair.Key] = CloneValue(pair.Value);
+                return copy;
+        }
+
+        static object CloneValue(object value)
+        {
+            System.Collections.IDictionary dictionary = value as System.Collections.IDictionary;
+            if (dictionary != null)
             {
-                Warn("保存 settings.json 失败: " + ex.Message);
+                Dictionary<string, object> copy = new Dictionary<string, object>();
+                foreach (System.Collections.DictionaryEntry pair in dictionary) copy[Convert.ToString(pair.Key)] = CloneValue(pair.Value);
+                return copy;
             }
+            if (!(value is string) && value is System.Collections.IEnumerable)
+            {
+                List<object> copy = new List<object>();
+                foreach (object item in (System.Collections.IEnumerable)value) copy.Add(CloneValue(item));
+                return copy.ToArray();
+            }
+            return value;
         }
 
         // ---------- 带校验的读取辅助（外观参数用）----------

@@ -32,6 +32,10 @@ namespace Clover
         readonly HashSet<string> shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int resultCount;
         int generation;
+        SearchQuerySession activeQuery;
+        readonly object queryGate = new object();
+        readonly HashSet<SearchQuerySession> queries = new HashSet<SearchQuerySession>();
+        bool stopped;
         bool completed;
         string lastQuery = "";
         ContextMenu activeMenu;
@@ -45,6 +49,9 @@ namespace Clover
         /// <summary>结果成功打开后通知宿主记录真实启动历史。</summary>
         public Action<string> ResultOpened;
 
+        /// <summary>需要向宿主展示的状态提示（如剪贴板占用）。</summary>
+        public Action<string> Notice;
+
         /// <summary>
         /// 当前已显示的结果条数（底部计数栏用）。
         ///
@@ -57,6 +64,7 @@ namespace Clover
         }
 
         public bool Completed { get { return completed; } }
+        internal int PendingQueriesForTest { get { lock (queryGate) return queries.Count; } }
 
         /// <summary>立即撤掉过期结果；实际匹配仍由宿主防抖后执行。</summary>
         public void Invalidate()
@@ -133,6 +141,7 @@ namespace Clover
         {
             try
             {
+                CancelQuery();
                 unchecked { generation++; }
                 shown.Clear();
                 resultCount = 0;
@@ -145,6 +154,26 @@ namespace Clover
             catch { }
         }
 
+        void CancelQuery()
+        {
+            if (activeQuery != null) activeQuery.Cancel();
+            activeQuery = null;
+        }
+
+        internal void Shutdown()
+        {
+            stopped = true;
+            Clear();
+            SearchQuerySession[] pending;
+            lock (queryGate) { pending = new List<SearchQuerySession>(queries).ToArray(); }
+            Stopwatch deadline = Stopwatch.StartNew();
+            foreach (SearchQuerySession session in pending)
+            {
+                session.Cancel();
+                session.Wait(Math.Max(0, 150 - (int)deadline.ElapsedMilliseconds));
+            }
+        }
+
         /// <summary>
         /// 应用清单（由 PanelWindow 注入）。
         ///
@@ -153,6 +182,10 @@ namespace Clover
         /// 不能每次都读盘。PanelWindow 已经持有内存中的 catalog，传进来即可。
         /// </summary>
         public Func<List<AppItem>> CatalogProvider;
+        readonly HashSet<string> pendingEntryLaunches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly LaunchThrottle entryLaunchThrottle = new LaunchThrottle(2000);
+        AppItem CatalogEntry(string path) { var apps = CatalogProvider == null ? null : CatalogProvider(); return apps == null ? null : apps.Find(a => a.Path == path); }
+        string ActualPath(string path) { var app = CatalogEntry(path); return LaunchEntries.IsCustom(app) ? app.LaunchExecutable : path; }
 
         /// <summary>系统索引结果也可读取启动历史，避免只对目录结果个性化。</summary>
         public Func<string, int> UsageProvider;
@@ -181,14 +214,14 @@ namespace Clover
                 foreach (AppItem a in apps)
                 {
                     if (a == null || a.Hidden || a.ExcludedEntry || string.IsNullOrEmpty(a.Path)) continue;
-                    if (!SearchRanking.Matches(a.Name, query)) continue;
+                    if (!SearchRanking.Matches(LaunchEntries.Label(a), query)) continue;
 
                     SearchResult r = new SearchResult();
-                    r.Name = a.Name;
+                    r.Name = LaunchEntries.Label(a);
                     r.Path = a.Path;
                     r.IsFolder = false;
-                    r.Source = "已安装";
-                    r.Ext = Path.GetExtension(a.Path).ToLowerInvariant();
+                    r.Source = LaunchEntries.IsCustom(a) ? a.EntryPurpose : "已安装";
+                    r.Ext = LaunchEntries.IsCustom(a) ? ".exe" : Path.GetExtension(a.Path).ToLowerInvariant();
                     r.Usage = a.Usage;
                     r.LastUsed = a.LastUsed;
                     r.Pinned = false;
@@ -223,8 +256,9 @@ namespace Clover
         {
             try
             {
+                if (stopped) return;
                 if (!string.Equals(lastQuery, query, StringComparison.Ordinal)) Clear();
-                else unchecked { generation++; }
+                else { CancelQuery(); unchecked { generation++; } }
                 lastQuery = query;
                 if (host == null) return;
                 if (string.IsNullOrWhiteSpace(query)) return;
@@ -245,21 +279,33 @@ namespace Clover
                 List<SearchResult> ownMain = MatchCatalog(query);
                 RenderMerged(ownMain, null, query, false);
 
+                if (ownGeneration != generation || stopped) return;
+                SearchQuerySession session = new SearchQuerySession();
+                activeQuery = session;
+                lock (queryGate) { queries.Add(session); }
+
                 // ---- 第一级：系统补充（后台）----
                 // 即使搜索索引尚未预热，首次递归开始菜单/读取注册表也不会占住 UI。
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    List<SearchResult> instant = SystemSearch.Instant(query);
                     try
                     {
+                        List<SearchResult> instant = SystemSearch.Instant(query, session.Token);
+                        if (session.IsCanceled) return;
                         host.Dispatcher.BeginInvoke(new Action(delegate
                         {
-                            if (ownGeneration != generation) return;
+                            if (stopped || session.IsCanceled || ownGeneration != generation) return;
                             DecorateUsage(instant);
                             RenderMerged(ownMain, instant, query, true);
                         }));
                     }
+                    catch (OperationCanceledException) { }
                     catch { }
+                    finally
+                    {
+                        session.Complete();
+                        lock (queryGate) { queries.Remove(session); }
+                    }
                 });
                 NotifyChanged();
 
@@ -310,7 +356,8 @@ namespace Clover
 
                     // 只对**非空**名字加键：空名的结果不做名字去重。
                     string normName = (r.Name ?? "").Trim().ToLowerInvariant();
-                    if (normName.Length > 0 && !shown.Add("N:" + normName)) continue;
+                    bool knownEntry = r.Source == "已安装" || r.Path.StartsWith("clover-entry:", StringComparison.Ordinal);
+                    if (normName.Length > 0 && !shown.Add("N:" + r.RoleRank + "|" + normName) && !knownEntry) continue;
 
                     if (previousRole != r.RoleRank)
                     {
@@ -381,6 +428,12 @@ namespace Clover
                 if (main != null) main = main.FindAll(result => result != null && ResultAllowed(result));
                 if (extra != null) extra = extra.FindAll(result => result != null && ResultAllowed(result));
             }
+            // Catalog identity/aliases take precedence over a second system scan.
+            // Do not hide a real independent entry merely because its label matches.
+            var catalogApps = CatalogProvider == null ? null : CatalogProvider();
+            if (extra != null && catalogApps != null) extra = extra.FindAll(result => !catalogApps.Exists(app => app != null
+                && (string.Equals(app.Path, result.Path, StringComparison.OrdinalIgnoreCase)
+                    || app.AliasPaths.Exists(alias => string.Equals(alias, result.Path, StringComparison.OrdinalIgnoreCase)))));
             List<SearchResult> merged = SearchRanking.Merge(main, extra, query, MaxDisplay);
             AppendBatch(merged);
             if (final)
@@ -526,8 +579,11 @@ namespace Clover
                 // exe / lnk：复用应用图标缓存（已有）
                 if (r.Ext == ".exe" || r.Ext == ".lnk" || r.Ext == ".url" || r.Ext == ".appref-ms")
                 {
+                    List<AppItem> available = CatalogProvider == null ? null : CatalogProvider();
+                    AppItem appIcon = available == null ? null : available.Find(a => a.Path == r.Path);
+                    string iconPath = appIcon == null ? r.Path : LaunchEntries.Icon(appIcon);
                     ImageSource src;
-                    if (!AppIcons.TryGetCached(r.Path, out src))
+                    if (!AppIcons.TryGetCached(iconPath, out src))
                     {
                         Grid holder = new Grid { Width = 22, Height = 22 };
                         TextBlock wait = new TextBlock();
@@ -540,7 +596,7 @@ namespace Clover
                         wait.VerticalAlignment = VerticalAlignment.Center;
                         holder.Children.Add(wait);
                         int ownGeneration = generation;
-                        AppIcons.GetAsync(r.Path, delegate(ImageSource loaded)
+                        AppIcons.GetAsync(iconPath, delegate(ImageSource loaded)
                         {
                             try
                             {
@@ -650,11 +706,25 @@ namespace Clover
         }
 
         /// <summary>打开：文件夹用资源管理器，文件用默认程序。</summary>
-        void Open(SearchResult r)
+        async void Open(SearchResult r)
         {
+            bool ownsPending = false;
             try
             {
                 if (!IsCurrentResult(r) || string.IsNullOrEmpty(r.Path)) return;
+                AppItem entry = CatalogEntry(r.Path);
+                if (LaunchEntries.IsCustom(entry))
+                {
+                    if (pendingEntryLaunches.Contains(r.Path) || entryLaunchThrottle.IsBlocked(r.Path, Stopwatch.GetTimestamp())) return;
+                    pendingEntryLaunches.Add(r.Path);
+                    ownsPending = true;
+                    using (var custom = await StartupManager.RunSta(delegate { return LaunchEntries.Prepare(entry); }))
+                    {
+                        if (!IsCurrentResult(r)) return;
+                        Process.Start(custom.Info); entryLaunchThrottle.MarkSent(r.Path, Stopwatch.GetTimestamp());
+                        if (ResultOpened != null) ResultOpened(r.Path); return;
+                    }
+                }
                 if (r.IsFolder)
                 {
                     if (Directory.Exists(r.Path)) Process.Start("explorer.exe", "\"" + r.Path + "\"");
@@ -679,7 +749,9 @@ namespace Clover
             catch (Exception ex)
             {
                 Ui.LogError(ex, "打开搜索结果");
+                if (Notice != null) Notice("未启动：" + ex.GetBaseException().Message);
             }
+            finally { if (ownsPending && r != null) pendingEntryLaunches.Remove(r.Path); }
         }
 
         /// <summary>
@@ -773,7 +845,7 @@ namespace Clover
                             return;
                         }
 
-                        string dir = Path.GetDirectoryName(r.Path);
+                        string dir = Path.GetDirectoryName(ActualPath(r.Path));
                         if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
                             Process.Start("explorer.exe", "\"" + dir + "\"");
                     }
@@ -785,20 +857,17 @@ namespace Clover
                 copy.Header = "复制路径";
                 copy.Click += delegate
                 {
-                    try
+                    if (!valid()) return;
+                    string error;
+                    if (ClipboardService.TrySetText(CopyTextOf(ActualPath(r.Path)), out error))
                     {
-                        if (!valid()) return;
-                        if (AppPaths.IsShellPath(r.Path))
-                        {
-                            string aumid = AppPaths.ExtractAumid(r.Path);
-                            Clipboard.SetText(string.IsNullOrEmpty(aumid) ? r.Path : aumid);
-                        }
-                        else
-                        {
-                            Clipboard.SetText(r.Path);
-                        }
+                        if (Notice != null) Notice("已复制到剪贴板");
                     }
-                    catch { }
+                    else
+                    {
+                        Ui.LogError(new InvalidOperationException(error), "复制搜索结果路径");
+                        if (Notice != null) Notice(error);
+                    }
                 };
                 cm.Items.Add(copy);
 

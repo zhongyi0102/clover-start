@@ -47,6 +47,11 @@ namespace Clover
                 settings.HideTaskbar = false;
                 trigger = new TriggerWindow(root, settings);
 
+                Check(TriggerWindow.FormatHotkeyStatus(true, 0).Contains("已注册"),
+                    "快捷键成功状态可读");
+                Check(TriggerWindow.FormatHotkeyStatus(false, 1409).Contains("其他程序占用"),
+                    "快捷键冲突状态包含明确原因");
+
                 Button button = trigger.TestRootButton;
                 Check(button != null, "交互根节点存在");
                 Check(button is Button, "交互根节点是原生 Button");

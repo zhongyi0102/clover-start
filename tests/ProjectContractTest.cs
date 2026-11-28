@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -248,18 +249,20 @@ namespace Clover
             {
                 Ui.ApplyTheme(Ui.ThemeMode.Light);
                 dialog = SettingsWindow.BuildForTest(null, settings, null, settingsRoot, SettingsWindow.Section.General);
-                Check(dialog != null && dialog.Width == 580 && !double.IsInfinity(dialog.MaxHeight)
+                Check(dialog != null && dialog.Width == 860 && !double.IsInfinity(dialog.MaxHeight)
                     && !double.IsInfinity(dialog.MaxWidth), "设置页默认加宽并限制在显示器工作区");
                 dialog.Show(); dialog.UpdateLayout(); Pump();
+                SettingsNavigation nav = SettingsNavigation.For(dialog);
                 ScrollViewer scroll = null;
                 foreach (ScrollViewer candidate in Visuals<ScrollViewer>(dialog))
                     if (candidate.Name == "SettingsScroll") scroll = candidate;
                 Check(scroll != null && scroll.HorizontalScrollBarVisibility == ScrollBarVisibility.Disabled,
                     "设置页只有内容纵向滚动");
-                Check(Visuals<CheckBox>(dialog).Count == 5 && Text(dialog, "常规").FontSize == 16,
-                    "五个现有开关保留，标题字号明确");
+                Check(Visuals<CheckBox>(dialog).Count == 3 && Visuals<TextBlock>(dialog).Any(t => t.Text == "常规" && t.FontSize == 16),
+                    "常规页三个现有开关保留，标题字号明确");
                 Check(Text(dialog, "修改即时生效") != null && Named<Button>(dialog, "保存") == null,
                     "即时生效说明可见，不引入保存按钮");
+                nav.Select(SettingsWindow.Section.Maintenance); dialog.UpdateLayout(); Pump();
                 Expander details = Named<Expander>(dialog, "诊断详情");
                 Check(details != null && !details.IsExpanded && Text(dialog, "任务栏定位") == null,
                     "诊断默认折叠，不堆技术坐标");
@@ -281,9 +284,11 @@ namespace Clover
                 Check(Text(dialog, "运行中 · 系统接管未启用") != null,
                     "维护默认显示简短运行状态");
 
+                nav.Select(SettingsWindow.Section.Taskbar); dialog.UpdateLayout(); Pump();
+                CheckBox mini = Named<CheckBox>(dialog, "迷你任务栏");
+                nav.Select(SettingsWindow.Section.General); dialog.UpdateLayout(); Pump();
                 CheckBox fullscreen = Named<CheckBox>(dialog, "全屏时隐藏悬浮按钮");
                 CheckBox hover = Named<CheckBox>(dialog, "鼠标移到按钮位置时临时显示");
-                CheckBox mini = Named<CheckBox>(dialog, "迷你任务栏");
                 Check(!hover.IsEnabled && hover.IsChecked == true
                     && System.Windows.Automation.AutomationProperties.GetHelpText(hover).Contains("需先开启"),
                     "依赖关闭时明确禁用原因且保留子项值");
@@ -311,7 +316,7 @@ namespace Clover
                     { RoutedEvent = Keyboard.KeyUpEvent });
                 Pump();
                 Check(fullscreen.IsChecked == true && settings.FullscreenDetect, "原生开关Space立即切换并写盘");
-                Toggle(mini);
+                nav.Select(SettingsWindow.Section.Taskbar); dialog.UpdateLayout(); Pump(); Toggle(mini);
                 Check(settings.MiniTaskbar && Settings.Load(settingsRoot).MiniTaskbar,
                     "整行开关保留原操作和即时持久化");
                 Border track = (Border)mini.Template.FindName("ToggleTrack", mini);
@@ -319,12 +324,13 @@ namespace Clover
                 Check(thumb.HorizontalAlignment == HorizontalAlignment.Right
                     && ((SolidColorBrush)track.Background).Color == Ui.Accent.Color,
                     "开启状态同时以位置和项目强调色表达");
-                Toggle(mini); Toggle(fullscreen);
+                Toggle(mini); nav.Select(SettingsWindow.Section.General); dialog.UpdateLayout(); Pump(); Toggle(fullscreen);
                 scroll.ScrollToTop(); Pump(); SaveSettings(dialog, "settings-light.png");
 
                 foreach (double width in new double[] { 580, 420 })
                 {
                     dialog.Width = width; dialog.Height = 400; dialog.UpdateLayout(); Pump();
+                    nav.Select(SettingsWindow.Section.DeskFiles); dialog.UpdateLayout(); Pump(); scroll = nav.Page(SettingsWindow.Section.DeskFiles);
                     Button change = Named<Button>(dialog, "更改目录…");
                     Button open = Named<Button>(dialog, "打开目录");
                     Button reset = Named<Button>(dialog, "恢复默认");
@@ -338,7 +344,7 @@ namespace Clover
                     Check(path != null && path.Text == (string)path.ToolTip
                         && path.TextTrimming == TextTrimming.CharacterEllipsis && copy.ActualHeight <= 36,
                         "长目录有完整悬停说明，复制按钮不拉高，宽度 " + width);
-                    details.IsExpanded = true; dialog.UpdateLayout(); Pump();
+                    nav.Select(SettingsWindow.Section.Maintenance); details.IsExpanded = true; dialog.UpdateLayout(); Pump(); scroll = nav.Page(SettingsWindow.Section.Maintenance);
                     Check(Text(dialog, "任务栏定位") != null && Named<Button>(dialog, "复制任务栏定位").ActualHeight <= 36,
                         "展开诊断保留详情和复制，不拉高按钮，宽度 " + width);
                     var bar = (System.Windows.Controls.Primitives.ScrollBar)scroll.Template.FindName("PART_VerticalScrollBar", scroll);
@@ -360,6 +366,8 @@ namespace Clover
                 SaveSettings(dialog, "settings-narrow.png");
                 dialog.Width = 580; dialog.Height = Math.Min(740, dialog.MaxHeight); scroll.ScrollToTop();
                 Ui.ApplyTheme(Ui.ThemeMode.Dark); dialog.UpdateLayout(); Pump();
+                nav.Select(SettingsWindow.Section.Taskbar); dialog.UpdateLayout(); Pump();
+                thumb = (Border)mini.Template.FindName("ToggleThumb", mini);
                 Check(((SolidColorBrush)dialog.Background).Color == Ui.Bg.Color
                     && ((SolidColorBrush)thumb.Background).Color == Ui.Sub.Color,
                     "深色使用共享表面与开关刷子，无浅色残留");
@@ -369,12 +377,13 @@ namespace Clover
                 Ui.ApplyTheme(Ui.ThemeMode.Light);
                 ((FrameworkElement)dialog.Content).LayoutTransform = new ScaleTransform(1.5, 1.5);
                 dialog.Width = 420; dialog.Height = 400; dialog.UpdateLayout(); Pump();
+                nav.Select(SettingsWindow.Section.DeskFiles); dialog.UpdateLayout(); Pump(); scroll = nav.Page(SettingsWindow.Section.DeskFiles);
                 Button scaledChange = Named<Button>(dialog, "更改目录…");
                 WrapPanel scaledActions = (WrapPanel)VisualTreeHelper.GetParent(scaledChange);
                 Check(Inside(scaledChange, scaledActions) && Inside(Named<Button>(dialog, "恢复默认"), scaledActions)
                     && scaledActions.ActualWidth <= scroll.ViewportWidth + 1,
                     "窄窗口150%内容缩放后目录按钮自然换行不截断");
-                details.IsExpanded = true; scroll.ScrollToBottom(); Pump();
+                nav.Select(SettingsWindow.Section.Maintenance); details.IsExpanded = true; dialog.UpdateLayout(); Pump(); scroll = nav.Page(SettingsWindow.Section.Maintenance); scroll.ScrollToBottom(); Pump();
                 Check(Inside(Named<Button>(dialog, "撤销系统改动"), scroll), "缩放并展开诊断后底部操作仍可达");
                 SaveSettings(dialog, "settings-scaled.png");
             }

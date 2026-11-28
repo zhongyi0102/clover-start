@@ -47,6 +47,7 @@ namespace Clover
             TestDeterministic();
             TestMemoryIndex();
             TestInvalidationDuringWarmup();
+            TestCancellation();
             TestNoDeepRemnants();
 
             Console.WriteLine();
@@ -266,7 +267,7 @@ namespace Clover
 
             // Instant 必须还在
             System.Reflection.MethodInfo instant = t.GetMethod("Instant",
-                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                new Type[] { typeof(string) });
             Check(instant != null, "★SystemSearch.Instant 仍存在");
             Check(instant != null && instant.ReturnType == typeof(List<SearchResult>),
                 "Instant 返回 List<SearchResult>");
@@ -304,6 +305,49 @@ namespace Clover
                 }
             }
             Console.WriteLine();
+        }
+
+        static void TestCancellation()
+        {
+            ManualResetEvent building = new ManualResetEvent(false), release = new ManualResetEvent(false);
+            ManualResetEvent done = new ManualResetEvent(false);
+            CancellationTokenSource cancellation = new CancellationTokenSource();
+            int builds = 0; bool canceled = false;
+            Thread query = null;
+            try
+            {
+                SystemSearch.SetIndexBuilderForTest(delegate
+                {
+                    Interlocked.Increment(ref builds); building.Set(); release.WaitOne(3000);
+                    return new List<SearchResult> { new SearchResult { Name = "独立索引", Path = "test.exe", Source = "测试" } };
+                });
+                query = new Thread(delegate()
+                {
+                    try { SystemSearch.Instant("独立", cancellation.Token); }
+                    catch (OperationCanceledException) { canceled = true; }
+                    finally { done.Set(); }
+                });
+                query.IsBackground = true; query.Start();
+                Check(building.WaitOne(1000), "查询触发独立共享索引建设");
+                cancellation.Cancel();
+                Check(done.WaitOne(1000) && canceled, "取消查询无需等待阻塞索引构建完成");
+                release.Set();
+                Check(SpinWait.SpinUntil(delegate { return SystemSearch.IndexedCount == 1; }, 2000), "取消查询不破坏共享索引");
+                Check(SystemSearch.Instant("独立").Count == 1 && builds == 1, "后续查询复用同一个建设结果");
+                bool preCanceled = false;
+                try { SystemSearch.Instant("独立", cancellation.Token); } catch (OperationCanceledException) { preCanceled = true; }
+                Check(preCanceled, "已取消请求不继续遍历索引");
+                SearchQuerySession session = new SearchQuerySession();
+                session.Cancel(); session.Cancel(); session.Complete(); session.Complete(); session.Cancel();
+                Check(session.IsCanceled, "搜索会话取消、收尾幂等，完成后不访问已释放取消源");
+            }
+            finally
+            {
+                release.Set(); if (query != null) query.Join(1000);
+                SpinWait.SpinUntil(delegate { return SystemSearch.IndexedCount == 1; }, 2000);
+                SystemSearch.SetIndexBuilderForTest(null);
+                cancellation.Dispose(); building.Close(); release.Close(); done.Close();
+            }
         }
 
         // ---------- 辅助 ----------

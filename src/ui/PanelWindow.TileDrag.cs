@@ -302,7 +302,7 @@ namespace Clover
 
         bool SameDragGroup(AppItem a, AppItem b)
         {
-            if (showingCommon) return true;
+            if (showingCommon) return IsCommonPinned(a) == IsCommonPinned(b);
             return a.LowValue == b.LowValue && HasStoreLabel(a) == HasStoreLabel(b);
         }
 
@@ -490,6 +490,7 @@ namespace Clover
                 // 分批渲染通常只持续几个 Dispatcher 周期。若用户在这极短窗口里
                 // 已经开始拖动，不提交半份列表，也不退回全量刷新；等内容稳定后再拖。
                 if (tileRenderPending || pendingRenderApps != null) return;
+                if (showingCommon) target = ClampDragInsertion(a, target);
 
                 List<AppItem> newOrder = new List<AppItem>(renderedApps);
                 AppItem moved = newOrder[from];
@@ -506,7 +507,8 @@ namespace Clover
 
                 newOrder.Insert(target, moved);
 
-                // 常用一套顺序；全部仍保持角色与商店分区。
+                if (showingCommon) RegroupCommonPins(newOrder);
+                // 全部仍保持角色与商店分区。
                 if (current == "") RegroupAllSections(newOrder);
 
                 Dictionary<Border, Point> positions = animate && !Ui.ReducedMotion ? CaptureTilePositions() : null;

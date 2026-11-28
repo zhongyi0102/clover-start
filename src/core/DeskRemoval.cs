@@ -53,8 +53,10 @@ namespace Clover
         public static Result MoveToDesktop(string deskFolder)
         {
             Result r = new Result();
+            FileOperationLifetime.Scope scope = null;
             try
             {
+                scope = FileOperationLifetime.Enter("放回并移除收纳目录 " + deskFolder);
                 if (string.IsNullOrEmpty(deskFolder)) return r;
                 if (!Directory.Exists(deskFolder)) return r;
 
@@ -77,7 +79,7 @@ namespace Clover
                 foreach (string d in dirs) MoveOne(d, desktop, r, true);
 
                 // ---- 全成功才删空文件夹 ----
-                if (r.AllOk)
+                if (r.AllOk && !FileOperationLifetime.CancellationRequested)
                 {
                     try
                     {
@@ -106,6 +108,7 @@ namespace Clover
                 r.Reasons.Add(ex.Message);
                 return r;
             }
+            finally { if (scope != null) { if (!r.AllOk) scope.Fail(); scope.Dispose(); } }
         }
 
         /// <summary>搬一个文件或文件夹，冲突时自动改名。</summary>

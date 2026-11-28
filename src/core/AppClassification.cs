@@ -72,6 +72,7 @@ namespace Clover
                 if (app == null || string.IsNullOrWhiteSpace(app.Path)) continue;
                 string key = HiddenApps.Normalize(app.Path);
                 AppRole role;
+                if (!roles.ContainsKey(key)) foreach (string alias in app.AliasPaths) { AppRole legacy; if (roles.TryGetValue(HiddenApps.Normalize(alias), out legacy)) { roles[key] = legacy; break; } }
                 if (!roles.TryGetValue(key, out role))
                 {
                     // 无法辨别是新安装还是新发现，统一按新入口优待，不使用“未启动”降级。
@@ -81,14 +82,20 @@ namespace Clover
                 }
                 if (settings != null)
                 {
+                    foreach (string alias in app.AliasPaths)
+                    {
+                        if (Contains(settings.ComputerAppRoles, alias)) role = AppRole.Computer;
+                        if (Contains(settings.AuxiliaryAppRoles, alias) || Contains(settings.LowValueMarked, alias)) role = AppRole.LowValue;
+                        if (Contains(settings.ActiveAppRoles, alias) || Contains(settings.LowValueUnmarked, alias)) role = AppRole.User;
+                    }
                     if (Contains(settings.ComputerAppRoles, app.Path)) role = AppRole.Computer;
                     if (Contains(settings.AuxiliaryAppRoles, app.Path) || Contains(settings.LowValueMarked, app.Path)) role = AppRole.LowValue;
                     if (Contains(settings.ActiveAppRoles, app.Path) || Contains(settings.LowValueUnmarked, app.Path)) role = AppRole.User;
                 }
                 if (hidden != null && hidden.IsException(app.Path)) role = AppRole.User;
-                app.Hidden = hidden != null && hidden.IsHidden(app.Path);
+                app.Hidden = app.PanelSuppressed || (hidden != null && (hidden.IsHidden(app.Path) || app.AliasPaths.Exists(hidden.IsHidden)));
                 // 仅迁移此前自动/建议收起的明确电脑入口。手动、批量隐藏和可选界面保留。
-                if (app.Hidden && role == AppRole.Computer && hidden != null)
+                if (app.Hidden && !app.PanelSuppressed && role == AppRole.Computer && hidden != null && hidden.IsHidden(app.Path))
                 {
                     HideReason reason = hidden.ReasonOf(app.Path);
                     if (reason.Type == HideReason.Kind.Automatic || reason.Type == HideReason.Kind.Suggested)
@@ -97,7 +104,7 @@ namespace Clover
                 app.Role = role;
                 app.RoleDetail = role == AppRole.Computer ? "电脑或其他软件调用；仅搜索显示"
                     : role == AppRole.LowValue ? "命令行、配套配置、维护或待确认入口" : "用户用的";
-                app.ExcludedEntry = IsNonAppEntry(app.Name, app.Path);
+                app.ExcludedEntry = IsNonAppEntry(app.Name, LaunchEntries.IsCustom(app) ? app.LaunchExecutable : app.Path);
                 app.LowValue = role == AppRole.LowValue;
                 app.LowValueReason = app.LowValue ? LowValueReason.ManualMarked : LowValueReason.None;
                 app.LowValueDetail = app.LowValue ? app.RoleDetail : "";

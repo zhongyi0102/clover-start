@@ -65,6 +65,9 @@ namespace Clover
         volatile int loadGeneration;
         volatile bool disposed;
         bool active;
+        bool deletePending;
+        int pageEpoch;
+        internal bool DeletePending { get { return deletePending; } }
         double savedScrollOffset;
         bool hasRenderedRows;
         System.Windows.Threading.DispatcherTimer loadTimeout;
@@ -103,9 +106,11 @@ namespace Clover
 
         /// <summary>拖拽起始点（用于阈值判断，避免单击/双击误触发拖拽）。</summary>
         Point dragStart = new Point(double.NaN, double.NaN);
+        bool rowDragStarted;
 
         /// <summary>底部「撤销」提示条。懒创建。</summary>
         UndoBar undoBar;
+        readonly Dictionary<string, RecycleReceipt> deleteReceipts = new Dictionary<string, RecycleReceipt>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>提示条的宿主容器（filesPanel 的末尾）。</summary>
         StackPanel undoHost;
@@ -392,7 +397,7 @@ namespace Clover
 
         /// <summary>数量集中在面板右下角，来源范围和异常留在列表上方。</summary>
         internal void AttachStatus(TextBlock host) { statusText = host; PublishStatus(); }
-        void SetStatus(string text) { status = text ?? ""; PublishStatus(); }
+        void SetStatus(string text) { status = deletePending ? "正在移到回收站…" : text ?? ""; PublishStatus(); }
         void PublishStatus()
         {
             if (!active || statusText == null) return;
@@ -413,6 +418,7 @@ namespace Clover
                 ScrollViewer scroll = FindScrollViewer();
                 if (scroll != null) savedScrollOffset = scroll.VerticalOffset;
                 active = false;
+                pageEpoch++;
                 loadGeneration++; // 丢弃离开页面前尚未完成的扫描回调，不清浏览状态。
                 if (loadTimeout != null) loadTimeout.Stop();
             }
@@ -1495,6 +1501,7 @@ namespace Clover
             {
 
                         dragStart = ev.GetPosition(b);   // 记录拖拽起点
+                        rowDragStarted = false;
                         if (ev.ClickCount == 2)
                         {
                             ev.Handled = true;
@@ -1507,6 +1514,7 @@ namespace Clover
                 b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs ev)
                 {
                     dragStart = new Point(double.NaN, double.NaN);   // 松手清起点
+                    if (rowDragStarted) { rowDragStarted = false; return; }
                     if (ev.ClickCount == 2) return;                  // 双击的 Up 不当作单击
                     HandleRowClick(e, VisibleIndex(e.Path), ev);
                     b.Focus();
@@ -1576,6 +1584,8 @@ namespace Clover
                         catch (Exception ex) { Ui.Log("设置文件页内部拖动标记失败: " + ex.Message); }
 
                         // ★ 只允许 Copy：拖到资源管理器是"复制"，源文件不动
+                        rowDragStarted = true;
+                        dragStart = new Point(double.NaN, double.NaN);
                         DragDrop.DoDragDrop(b, data, DragDropEffects.Copy);
                     }
                     catch (Exception ex) { Ui.LogError(ex, "拖出文件"); }
@@ -1727,8 +1737,10 @@ namespace Clover
         ///
         /// 只对**被拒绝**的项提示提权，成功的项不重复处理。
         /// </summary>
-        public void ConfirmAndDelete()
+        public async void ConfirmAndDelete()
         {
+            if (deletePending || disposed || ErrorLog.ShuttingDown) return;
+            deletePending = true;
             try
             {
                 List<FileScanner.Entry> targets = new List<FileScanner.Entry>();
@@ -1749,6 +1761,7 @@ namespace Clover
                 {
                     if (!ConfirmDeleteDialog(targets.Count, hasFolder)) return;
                 }
+                if (disposed || ErrorLog.ShuttingDown) return;
 
                 // ---- 记住删除位置（用于删后选中）----
                 int firstIdx = -1;
@@ -1767,63 +1780,132 @@ namespace Clover
                 }
                 catch { }
 
-                FileOps.OpResult res = FileOps.Delete(paths, null, hwnd);
-
+                int epoch = pageEpoch;
+                List<FileScanner.Entry> originalVisible = visible;
+                HashSet<string> originalSelection = new HashSet<string>(selected, StringComparer.OrdinalIgnoreCase);
+                Func<bool> currentPage = delegate { return active && epoch == pageEpoch; };
+                Action<List<FileScanner.Entry>, bool> finish = delegate(List<FileScanner.Entry> done, bool preserve)
+                {
+                    bool sameSelection = currentPage() && ReferenceEquals(originalVisible, visible)
+                        && selected.SetEquals(originalSelection);
+                    FinishDelete(done, sameSelection ? firstIdx : -1, done.Count, preserve || !sameSelection);
+                };
                 ClosePreview();
+                SetStatus("正在移到回收站…");
+                FileOps.OpResult res = await FileOps.DeleteAsync(paths, null, hwnd, false,
+                    delegate { return disposed || ErrorLog.ShuttingDown; });
+                if (disposed || ErrorLog.ShuttingDown) return;
+                deleteReceipts.Clear();
+                foreach (FileOps.ItemResult result in res.Items)
+                    if (result.Outcome == FileOps.ItemOutcome.Succeeded && result.Receipt != null)
+                        deleteReceipts[result.Path] = result.Receipt;
 
                 // ---- 全成功 ----
                 if (res.Ok)
                 {
-                    FinishDelete(targets, firstIdx, targets.Count);
+                    finish(targets, false);
                     return;
                 }
 
-                // ---- 失败：判断是否权限问题 ----
-                if (IsPermissionFailure(res))
+                List<FileScanner.Entry> completed = new List<FileScanner.Entry>();
+                List<FileScanner.Entry> accessDenied = new List<FileScanner.Entry>();
+                bool uncertain = false;
+                if (res.Items.Count > 0)
                 {
-                    // 只对**被拒绝**的项提权；整批拒绝时 targets 就是全部被拒的
-                    // （FileOps.Delete 是「任何一项不合格就整批拒绝」，所以这里全是被拒项）
-                    if (!AskElevate("删除 " + targets.Count + " 项", true)) return;
-
-                    List<FileScanner.Entry> elevatedOk = new List<FileScanner.Entry>();
-                    List<FileScanner.Entry> elevatedFail = new List<FileScanner.Entry>();
-                    string firstErr = null;
-
-                    foreach (FileScanner.Entry t in targets)
+                    HashSet<string> confirmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (FileOps.ItemResult item in res.Items)
                     {
-                        string e2;
-                        if (Elevation.DeleteAsAdmin(t.Path, out e2)) elevatedOk.Add(t);
-                        else { elevatedFail.Add(t); if (firstErr == null) firstErr = e2; }
+                        if (item.Outcome == FileOps.ItemOutcome.Succeeded) confirmed.Add(item.Path);
+                        if (item.Outcome == FileOps.ItemOutcome.Unconfirmed
+                            || item.Outcome == FileOps.ItemOutcome.Canceled) uncertain = true;
+                        if (FileOps.IsAccessDenied(item))
+                        {
+                            FileScanner.Entry denied = targets.Find(delegate(FileScanner.Entry target)
+                            {
+                                return string.Equals(target.Path, item.Path, StringComparison.OrdinalIgnoreCase);
+                            });
+                            if (denied != null) accessDenied.Add(denied);
+                        }
+                    }
+                    completed.AddRange(targets.FindAll(item => confirmed.Contains(item.Path)));
+                }
+
+                // 取消或未确认意味着 Shell 可能已做过部分工作；绝不再提权重试。
+                if (!currentPage())
+                {
+                    if (completed.Count > 0) finish(completed, true);
+                    Refresh(true);
+                    return;
+                }
+                if (uncertain)
+                {
+                    if (completed.Count > 0) finish(completed, true);
+                    Refresh(true);
+                    MessageBox.Show(owner, res.Message, AppBrand.Text("四叶草 · 移到回收站"),
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    RestoreListFocus();
+                    return;
+                }
+
+                // 仅把逐项 HRESULT 明确为 Access Denied 的失败项交给 Shell 提权。
+                if (accessDenied.Count > 0)
+                {
+                    if (!AskElevate("将 " + accessDenied.Count + " 项移到回收站", true))
+                    {
+                        if (completed.Count > 0) finish(completed, true);
+                        RestoreListFocus();
+                        return;
                     }
 
-                    if (elevatedOk.Count > 0)
-                        FinishDelete(elevatedOk, firstIdx, elevatedOk.Count);
-
-                    if (elevatedFail.Count > 0)
+                    List<string> elevatedPaths = new List<string>();
+                    foreach (FileScanner.Entry target in accessDenied) elevatedPaths.Add(target.Path);
+                    if (disposed || ErrorLog.ShuttingDown || !currentPage()) return;
+                    FileOps.OpResult elevated = await FileOps.DeleteAsync(elevatedPaths, null, hwnd, true,
+                        delegate { return disposed || ErrorLog.ShuttingDown; });
+                    if (disposed || ErrorLog.ShuttingDown) return;
+                    HashSet<string> elevatedConfirmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (FileOps.ItemResult item in elevated.Items)
                     {
-                        // 部分失败：只报告失败项
-                        MessageBox.Show(owner,
-                            "提权删除完成 " + elevatedOk.Count + " 项，失败 " + elevatedFail.Count + " 项。"
-                            + (string.IsNullOrEmpty(firstErr) ? "" : "\r\n\r\n" + firstErr),
-                            AppBrand.Text("四叶草 · 删除"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                        // MessageBox 也会失焦，补一次
+                        if (item.Outcome != FileOps.ItemOutcome.Succeeded) continue;
+                        elevatedConfirmed.Add(item.Path);
+                        if (item.Receipt != null) deleteReceipts[item.Path] = item.Receipt;
+                    }
+                    completed.AddRange(accessDenied.FindAll(item => elevatedConfirmed.Contains(item.Path)));
+                    if (completed.Count > 0)
+                        finish(completed, completed.Count < targets.Count);
+
+                    if (currentPage() && (!elevated.Ok || completed.Count < targets.Count))
+                    {
+                        int remaining = targets.Count - completed.Count;
+                        string detail = !elevated.Ok ? elevated.Message : res.Message;
+                        string message = "已移到回收站 " + completed.Count + " 项，仍有 "
+                            + remaining + " 项未完成。"
+                            + (string.IsNullOrEmpty(detail) ? "" : "\r\n\r\n" + detail);
+                        MessageBox.Show(owner, message,
+                            AppBrand.Text("四叶草 · 移到回收站"), MessageBoxButton.OK, MessageBoxImage.Warning);
                         try { RestoreListFocus(); } catch { }
                     }
                     return;
                 }
 
-                // ---- 非权限失败 ----
+                if (completed.Count > 0) finish(completed, true);
                 MessageBox.Show(owner, res.Message, AppBrand.Text("四叶草 · 移到回收站"),
                     MessageBoxButton.OK, MessageBoxImage.Warning);
                 try { RestoreListFocus(); } catch { }
             }
             catch (Exception ex) { Ui.LogError(ex, "删除文件"); }
+            finally
+            {
+                deletePending = false;
+                if (!disposed && !ErrorLog.ShuttingDown)
+                    SetStatus(cached == null ? "" : BuildStats(matchedCount));
+            }
         }
 
         /// <summary>
         /// 删除成功后的收尾：淡出 → 刷新 → 选中 → 统计 → 撤销条。
         /// </summary>
-        void FinishDelete(List<FileScanner.Entry> deleted, int firstIdx, int count)
+        void FinishDelete(List<FileScanner.Entry> deleted, int firstIdx, int count, bool preserveRemaining = false)
         {
             try
             {
@@ -1854,7 +1936,7 @@ namespace Clover
                         anchorIndex = -1;
                         currentPath = null;
                     }
-                    else
+                    else if (firstIdx >= 0 && (!preserveRemaining || selected.Count == 0))
                     {
                         int target = firstIdx;
                         if (target >= visible.Count) target = visible.Count - 1;
@@ -1878,9 +1960,9 @@ namespace Clover
                     catch { }
                 }
 
-                // ---- 5. 撤销条（单个文件才给撤销；批量/文件夹走确认框，不给撤销）----
+                // ---- 5. 撤销仅包含有成功回执的项目；未确认或取消项不加入 ----
                 bool single = (deleted.Count == 1);
-                bool singleFile = single && deleted[0] != null && !deleted[0].IsFolder;
+                bool singleFile = deleted.Count > 0;
 
                 if (singleFile)
                 {
@@ -1888,32 +1970,29 @@ namespace Clover
                         undoBar = new UndoBar(undoHost);
 
                     // 点按钮后焦点回到文件列表（不跳搜索框、不触发面板外收起）
-                    undoBar.OnFocusBack = delegate
-                    {
-                        try { RestoreListFocus(); } catch { }
-                    };
-
                     if (undoBar != null)
                     {
-                        string name = deleted[0].Name;
-                        List<string> undoPaths = new List<string>(gone);
+                        undoBar.OnFocusBack = delegate { try { RestoreListFocus(); } catch { } };
+                        string name = single ? deleted[0].Name : deleted.Count + " 项";
+                        List<RecycleReceipt> receipts = new List<RecycleReceipt>();
+                        foreach (string path in gone)
+                        {
+                            RecycleReceipt receipt;
+                            receipts.Add(deleteReceipts.TryGetValue(path, out receipt) ? receipt : null);
+                        }
                         undoBar.Show("已移到回收站：" + name, delegate
                         {
                             try
                             {
-                                int n = UndoBar.RestoreFromRecycleBin(undoPaths);
-                                if (n > 0)
+                                SetStatus("正在还原…");
+                                UndoBar.RestoreReceiptsAsync(receipts, listPanel.Dispatcher, delegate(RecycleRestore.Result result)
                                 {
+                                    if (disposed) return;
                                     Refresh(true);
-                                    MessageBox.Show(owner, "已还原 " + n + " 项。",
-                                        AppBrand.Text("四叶草 · 撤销"), MessageBoxButton.OK, MessageBoxImage.Information);
-                                }
-                                else
-                                {
-                                    MessageBox.Show(owner,
-                                        "自动还原失败。\r\n\r\n请手动到回收站右键该文件 → 还原。",
-                                        AppBrand.Text("四叶草 · 撤销"), MessageBoxButton.OK, MessageBoxImage.Information);
-                                }
+                                    MessageBox.Show(owner, result.Message, AppBrand.Text("四叶草 · 撤销"),
+                                        MessageBoxButton.OK, result.Failed + result.Unconfirmed > 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
+                                    RestoreListFocus();
+                                });
                             }
                             catch (Exception ex) { Ui.LogError(ex, "撤销删除"); }
                         });
@@ -1924,7 +2003,7 @@ namespace Clover
                 //
                 // SHFileOperation（回收站删除）由 explorer.exe 代理执行，
                 // 会抢走前台激活状态。不恢复的话，删完文件面板键盘就不响应了。
-                try { RestoreListFocus(); } catch { }
+                if (active && firstIdx >= 0) try { RestoreListFocus(); } catch { }
             }
             catch (Exception ex) { Ui.LogError(ex, "删除收尾"); }
         }
@@ -1958,25 +2037,6 @@ namespace Clover
             catch { }
         }
 
-        /// <summary>这个 FileOps 失败是不是「权限不足」。</summary>
-        static bool IsPermissionFailure(FileOps.OpResult res)
-        {
-            try
-            {
-                if (res == null || res.Message == null) return false;
-
-                if (res.Status == FileOps.OpStatus.Failed)
-                {
-                    return res.Message.IndexOf("拒绝访问", StringComparison.Ordinal) >= 0
-                        || res.Message.IndexOf("权限", StringComparison.Ordinal) >= 0
-                        || res.Message.IndexOf("Access is denied", StringComparison.OrdinalIgnoreCase) >= 0
-                        || res.Message.IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0;
-                }
-                return false;
-            }
-            catch { return false; }
-        }
-
         /// <summary>
         /// 删除确认框：警告图标，「移到回收站 / 取消」，默认焦点在「取消」，居中于面板。
         ///
@@ -1987,9 +2047,9 @@ namespace Clover
         {
             try
             {
-                Window dlg = new Window();
+                Window dlg = AppWindows.Create(AppWindowKind.Confirmation);
                 dlg.WindowStyle = WindowStyle.None;
-                dlg.AllowsTransparency = true;
+                dlg.AllowsTransparency = false;
                 dlg.Background = Brushes.Transparent;
                 dlg.ResizeMode = ResizeMode.NoResize;
                 dlg.ShowInTaskbar = false;
@@ -2093,7 +2153,7 @@ namespace Clover
                 // 默认落在取消；只有用户主动 Tab 到删除按钮后，Enter/空格才会执行。
                 dlg.Loaded += delegate { try { cancelBtn.Focus(); } catch { } };
 
-                dlg.ShowDialog();
+                DialogChrome.Attach(dlg); dlg.ShowDialog();
 
                 // 模态框关闭后把焦点还回面板（否则键盘不响应）
                 try { RestoreListFocus(); } catch { }
@@ -2137,15 +2197,14 @@ namespace Clover
                 }
                 if (paths.Count == 0) return;
 
-                System.Collections.Specialized.StringCollection sc =
-                    new System.Collections.Specialized.StringCollection();
-                foreach (string p in paths) sc.Add(p);
-
-                System.Windows.DataObject data = new System.Windows.DataObject();
-                data.SetFileDropList(sc);
-                Clipboard.SetDataObject(data, true);
-
-                SetNotice("已复制 " + paths.Count + " 项到剪贴板");
+                string error;
+                if (ClipboardService.TrySetFiles(paths, out error))
+                    SetNotice("已复制 " + paths.Count + " 项到剪贴板");
+                else
+                {
+                    SetNotice(error);
+                    Ui.LogError(new InvalidOperationException(error), "复制文件");
+                }
             }
             catch (Exception ex) { Ui.LogError(ex, "复制文件"); }
         }
@@ -2199,7 +2258,7 @@ namespace Clover
         }
 
         // 用矢量轮廓兜底，不依赖系统图标字体，避免缺字时文件夹变成方框。
-        FrameworkElement MakeFileOutline(bool folder)
+        internal static FrameworkElement MakeFileOutline(bool folder)
         {
             System.Windows.Shapes.Path outline = new System.Windows.Shapes.Path();
             outline.Data = Geometry.Parse(folder
@@ -2227,6 +2286,7 @@ namespace Clover
                 anchorIndex = -1;
                 currentPath = null;
                 dragStart = new Point(double.NaN, double.NaN);
+                rowDragStarted = false;
                 ClosePreview();
                 UpdateSelectionVisuals();
             }
@@ -2743,7 +2803,7 @@ namespace Clover
         /// 返回 true = 用户点了「重试」。
         /// </summary>
         /// <param name="what">动作描述（如「打开 xxx」）</param>
-        /// <param name="isDelete">删除场景要额外提示「永久删除」</param>
+        /// <param name="isDelete">删除场景明确说明仍会进入回收站</param>
         bool AskElevate(string what, bool isDelete)
         {
             try
@@ -2751,7 +2811,7 @@ namespace Clover
                 string msg = "权限不足，是否以管理员身份重试？\r\n\r\n" + what;
                 if (isDelete)
                 {
-                    msg += "\r\n\r\n注意：提权删除将永久删除，不进回收站。";
+                    msg += "\r\n\r\n继续后会显示 Windows 管理员权限提示；项目仍会移到回收站。";
                 }
 
                 MessageBoxResult r = MessageBox.Show(owner, msg,
@@ -2823,8 +2883,14 @@ namespace Clover
 
         void CopyText(string text)
         {
-            try { Clipboard.SetText(text ?? ""); }
-            catch (Exception ex) { Ui.LogError(ex, "复制路径"); }
+            string error;
+            if (ClipboardService.TrySetText(text ?? "", out error))
+                SetNotice("已复制到剪贴板");
+            else
+            {
+                SetNotice(error);
+                Ui.LogError(new InvalidOperationException(error), "复制路径");
+            }
         }
 
         // ========== 状态维护 ==========

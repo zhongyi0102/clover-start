@@ -15,7 +15,7 @@ namespace Clover
     ///
     /// **设计约束**
     ///
-    /// 1. **不引入第三方控件**：按钮与色板用原生 Button，滑块用原生 Slider。
+    /// 1. 内容按钮／色板／滑块保留原生控件，窗口共用成熟UI宿主。
     /// 2. **拖动实时预览，松手才写盘**：
     ///    · 拖动中：只改 settings 内存值 + 调 panel.ApplyGlassSettingPreview()
     ///      （降采样 + 短防抖，几毫秒一次）
@@ -41,13 +41,13 @@ namespace Clover
         {
             try
             {
-                Window dlg = new Window();
+                if (AppWindows.ActivateWorkspace("appearance")) return;
+                Window dlg = AppWindows.Create(AppWindowKind.Workspace);
                 dlg.Title = "外观";
                 dlg.Width = DefaultW;
                 dlg.Height = DefaultH;
                 dlg.FontFamily = Ui.YaHei;
-                // 与另外两个长期配置窗口统一使用项目标题栏，只保留「关闭」。
-                // 四边四角拖拽由 WindowChrome + WM_NCHITTEST 钩子保留。
+                // 与其它长期窗口共用成熟标题栏与边缘缩放。
                 dlg.Background = Ui.Bg;
                 // 四边保留缩放热区，不再叠加内外两套 ResizeGrip。
                 dlg.ResizeMode = ResizeMode.CanResize;
@@ -56,8 +56,7 @@ namespace Clover
                 // 最大不超过屏幕工作区。初值按主屏算，窗口移动/尺寸变化时
                 // 再按所在屏幕重算（多显示器时上限跟着走）。
                 ApplyWorkAreaLimits(dlg);
-                // 不占任务栏（这是配置对话框，一闪而过）。
-                dlg.ShowInTaskbar = false;
+                dlg.ShowInTaskbar = true;
                 dlg.WindowStartupLocation = owner != null
                     ? WindowStartupLocation.CenterOwner
                     : WindowStartupLocation.CenterScreen;
@@ -72,11 +71,6 @@ namespace Clover
                 if (WindowPos.Attach(baseDir, WindowPos.Appearance, dlg))
                 {
                     dlg.WindowStartupLocation = WindowStartupLocation.Manual;
-                    if (dlg.WindowState == WindowState.Maximized)
-                    {
-                        dlg.WindowState = WindowState.Normal;
-                        Ui.Log("外观窗口记录为最大化，已强制还原（最大化下无法拖边缩放）");
-                    }
                 }
 
                 // 记录里可能存着撑满工作区的尺寸（最大化时存下来的），收回到合理大小。
@@ -907,7 +901,7 @@ namespace Clover
                     if (fitOperation != null && fitOperation.Status == DispatcherOperationStatus.Pending) return;
                     fitOperation = dlg.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
                     {
-                        if (!dlg.IsVisible) return;
+                        if (!dlg.IsVisible || dlg.WindowState != WindowState.Normal) return;
                         double bodyWidth = Math.Max(1, dlg.ActualWidth - Ui.S.Xl * 2 - 20);
                         body.Measure(new Size(bodyWidth, double.PositiveInfinity));
                         double contentHeight = body.DesiredSize.Height + footer.ActualHeight
@@ -935,7 +929,6 @@ namespace Clover
                 //
                 // 所以在 WM_NCHITTEST 里统一判断：命中窗口最外圈 6px 就返回
                 // HTLEFT/HTRIGHT/HTTOP/HTBOTTOM/四角，系统自动接管缩放与光标。
-                AttachResizeHook(dlg);
 
                 // ---- 跨屏后重算上限 ----
                 //
@@ -975,13 +968,10 @@ namespace Clover
                     catch (Exception ex) { Ui.LogError(ex, "外观关窗"); }
                 };
 
-                dlg.PreviewKeyDown += delegate(object s, KeyEventArgs e)
-                {
-                    if (e.Key == Key.Escape) { dlg.Close(); e.Handled = true; }
-                };
+                AppWindows.Escape(dlg, null);
 
                 DialogChrome.Attach(dlg);
-                dlg.ShowDialog();
+                AppWindows.ShowWorkspace("appearance", dlg);
             }
             catch (Exception ex)
             {
@@ -1059,43 +1049,9 @@ namespace Clover
             {
                 if (w == null) return;
 
-                double left = w.Left, top = w.Top;
-                double width = w.Width > 0 ? w.Width : w.MinWidth;
-                double height = w.Height > 0 ? w.Height : w.MinHeight;
-
-                double cx = left + width / 2.0;
-                double cy = top + height / 2.0;
-
-                System.Drawing.Rectangle wa = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
-                try
-                {
-                    foreach (System.Windows.Forms.Screen s in System.Windows.Forms.Screen.AllScreens)
-                    {
-                        System.Drawing.Rectangle r = s.WorkingArea;
-                        if (cx >= r.Left && cx <= r.Right && cy >= r.Top && cy <= r.Bottom)
-                        {
-                            wa = r;
-                            break;
-                        }
-                    }
-                }
-                catch { }
-
-                // WPF 用设备无关单位，需要按主屏比例换算一次。
-                double scaleX = 1.0, scaleY = 1.0;
-                try
-                {
-                    double sw = SystemParameters.PrimaryScreenWidth;
-                    double sh = SystemParameters.PrimaryScreenHeight;
-                    System.Drawing.Rectangle pw = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-                    if (pw.Width > 0 && sw > 0) scaleX = sw / pw.Width;
-                    if (pw.Height > 0 && sh > 0) scaleY = sh / pw.Height;
-                }
-                catch { }
-
-                const double Margin = 16;
-                double maxW = wa.Width * scaleX - Margin;
-                double maxH = wa.Height * scaleY - Margin;
+                Rect area = WindowPos.WorkAreaDip(w);
+                double maxW = area.Width;
+                double maxH = area.Height;
 
                 // 上限不能小于下限，否则 WPF 会抛异常
                 if (maxW < w.MinWidth) maxW = w.MinWidth;

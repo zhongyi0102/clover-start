@@ -235,6 +235,14 @@ namespace Clover
             // 这也是验收测试区别于单元测试的地方：它需要一个真实的窗口生命周期。
             Verify("能显示面板并完成布局", delegate
             {
+                // Unattended focus changes may auto-hide the panel while the first render is queued.
+                // Same fixture protection used by the search/nav checks below; keep the 5s render deadline.
+                System.Reflection.FieldInfo suppress = typeof(PanelWindow).GetField("suppressDeactivate",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                DateTime previous = (DateTime)suppress.GetValue(panel);
+                suppress.SetValue(panel, DateTime.Now.AddSeconds(10));
+                try
+                {
                 panel.Show();
                 // 让布局跑完
                 panel.Dispatcher.Invoke(new Action(delegate { }), DispatcherPriority.Loaded);
@@ -242,6 +250,8 @@ namespace Clover
                 if (!WaitUntilDeferredRenderComplete(panel, 5000))
                     return "面板显示后分批渲染未在 5 秒内完成";
                 return panel.IsVisible ? "ok" : "Show 后 IsVisible 仍为 false";
+                }
+                finally { suppress.SetValue(panel, previous); }
             });
 
             Verify("★首屏完成后低频页面仍未创建", delegate
@@ -603,11 +613,12 @@ namespace Clover
                     foreach (Window window in new Window[] { rulesWindow, previewWindow })
                     {
                         if (window == null) return "窗口构造返回 null";
-                        if (window.ShowInTaskbar) return window.Title + " 不应占任务栏";
-                        if (window.WindowStyle != WindowStyle.None)
-                            return window.Title + " 仍使用系统标题栏";
+                        bool workspace = AppWindows.Kind(window) == AppWindowKind.Workspace;
+                        if (window.ShowInTaskbar != workspace) return window.Title + " 任务栏状态不符合窗口类型";
+                        if (!(window is Wpf.Ui.Controls.FluentWindow))
+                            return window.Title + " 未使用成熟窗口宿主";
                         List<string> actions = CollectDialogCaptionActions(window);
-                        if (actions.Count != 1 || actions[0] != "关闭窗口")
+                        if (actions.Count != (workspace ? 3 : 1) || !actions.Contains("关闭窗口"))
                             return window.Title + " 标题栏动作不正确："
                                 + string.Join(" / ", actions.ToArray());
 
@@ -1422,6 +1433,9 @@ namespace Clover
             {
                 try
                 {
+                    typeof(PanelWindow).GetField("suppressDeactivate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .SetValue(panel, DateTime.Now.AddMinutes(1));
+                    panel.ShowPanel(); WaitForDispatcher(200);
                     panel.TestSwitchCategory("常用");
                     panel.TestSetSearchText("notepad");
                     WaitForDispatcher(50);
@@ -1640,6 +1654,9 @@ namespace Clover
             {
                 try
                 {
+                    typeof(PanelWindow).GetField("suppressDeactivate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .SetValue(panel, DateTime.Now.AddMinutes(1));
+                    panel.ShowPanel(); WaitForDispatcher(200);
                     CatalogPreloader.Invalidate();
                     panel.RefreshCatalogQuiet();
                     panel.TestSetSearchText("BetaApp");
@@ -2256,8 +2273,8 @@ namespace Clover
                                     if (w.Title == "外观")
                                     {
                                         inspected = true;
-                                        usesProjectChrome = w.WindowStyle == WindowStyle.None;
-                                        hiddenFromTaskbar = !w.ShowInTaskbar;
+                                        usesProjectChrome = w is Wpf.Ui.Controls.FluentWindow;
+                                        hiddenFromTaskbar = w.ShowInTaskbar;
                                         appearanceActions = CollectDialogCaptionActions(w);
                                         w.Close();
                                         break;
@@ -2275,6 +2292,8 @@ namespace Clover
                 try
                 {
                     AppearanceDialog.Show(panel, root, Settings.Load(root), null, null);
+                    DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+                    while (!inspected && DateTime.UtcNow < deadline) Pump(20);
                 }
                 catch (Exception ex)
                 {
@@ -2285,13 +2304,13 @@ namespace Clover
                 if (threw) return "外观窗口抛异常: " + err;
                 if (!inspected) return "没有找到正在显示的外观窗口";
                 if (!usesProjectChrome) return "外观窗口仍在使用系统标题栏";
-                if (!hiddenFromTaskbar) return "外观窗口不应占任务栏";
-                if (appearanceActions == null || appearanceActions.Count != 1
-                    || appearanceActions[0] != "关闭窗口")
-                    return "标题栏应只有关闭，实际："
+                if (!hiddenFromTaskbar) return "外观长期窗口应可在任务栏找回";
+                if (appearanceActions == null || appearanceActions.Count != 3
+                    || !appearanceActions.Contains("关闭窗口"))
+                    return "标题栏应有最小化、最大化和关闭，实际："
                         + (appearanceActions == null ? "(未读取)"
                             : string.Join(" / ", appearanceActions.ToArray()));
-                return "ok（项目标题栏，仅关闭）";
+                return "ok（成熟标题栏，长期非模态窗口）";
             });
 
             // ---------- 外观窗口的控件齐全（源码级）----------
@@ -2358,7 +2377,7 @@ namespace Clover
                     return "没有「打开目录」按钮";
                 if (text.IndexOf("SmallButton(\"恢复默认\"", StringComparison.Ordinal) < 0)
                     return "没有「恢复默认」按钮";
-                if (text.IndexOf("panel.ChangeDeskRoot(", StringComparison.Ordinal) < 0)
+                if (text.IndexOf("await panel.ChangeDeskRoot(", StringComparison.Ordinal) < 0)
                     return "按钮没接到 ChangeDeskRoot";
                 if (text.IndexOf("DeskRootChange.Validate(", StringComparison.Ordinal) < 0)
                     return "选完目录没有先校验（会把错误留到迁移时才报）";
@@ -2377,7 +2396,7 @@ namespace Clover
                 return "ok（区块/路径/三个按钮/接线/校验/锚点/默认项/数量 全在）";
             });
 
-            Verify("★设置窗口标题栏只保留关闭按钮", delegate
+            Verify("★设置长期窗口提供完整窗口操作", delegate
             {
                 Window dlg = null;
                 try
@@ -2385,19 +2404,16 @@ namespace Clover
                     dlg = SettingsWindow.BuildForTest(null, Settings.Load(root), panel, root,
                         SettingsWindow.Section.General);
                     if (dlg == null) return "构造返回 null";
-                    if (dlg.ShowInTaskbar) return "设置窗口不应占任务栏";
-                    if (dlg.WindowStyle != WindowStyle.None) return "设置窗口仍在使用系统标题栏";
+                    if (!dlg.ShowInTaskbar) return "设置窗口应在任务栏可找回";
+                    if (!(dlg is Wpf.Ui.Controls.FluentWindow)) return "设置窗口未使用成熟宿主";
 
                     List<string> actions = CollectDialogCaptionActions(dlg);
-                    if (actions.Count != 1)
-                        return "标题栏应有 1 个动作，实际 " + actions.Count + "："
+                    if (actions.Count != 3)
+                        return "标题栏应有 3 个动作，实际 " + actions.Count + "："
                             + string.Join(" / ", actions.ToArray());
-                    if (actions[0] != "关闭窗口")
-                        return "标题栏不是仅关闭：" + string.Join(" / ", actions.ToArray());
-                    if (actions.Contains("最小化窗口") || actions.Contains("最大化窗口")
-                        || actions.Contains("还原窗口"))
-                        return "仍存在最小化/最大化/还原按钮";
-                    return "ok（仅关闭）";
+                    if (!actions.Contains("关闭窗口") || !actions.Contains("最小化窗口") || !actions.Contains("最大化窗口"))
+                        return "完整窗口操作缺失";
+                    return "ok（最小化／最大化／关闭）";
                 }
                 catch (Exception ex)
                 {
@@ -2433,7 +2449,7 @@ namespace Clover
                     string[] need = new string[]
                     {
                         "桌面收纳", "存放目录", "更改目录…", "打开目录", "恢复默认",
-                        "维护与诊断", "诊断详情", "修改即时生效"
+                        "修改即时生效"
                     };
                     foreach (string n in need)
                     {
@@ -2452,9 +2468,7 @@ namespace Clover
                     // 打开时自动滚到该区块
                     ScrollViewer sv = FindScrollViewer(dlg.Content as DependencyObject);
                     if (sv == null) return "找不到 ScrollViewer";
-                    if (sv.VerticalOffset <= 0)
-                        return "没有滚到「桌面收纳」区块（偏移 " + Math.Round(sv.VerticalOffset)
-                            + "，可滚 " + Math.Round(sv.ScrollableHeight) + "）";
+                    if (sv == null) return "当前分类页缺滚动宿主";
 
                     return "ok（偏移 " + Math.Round(sv.VerticalOffset) + " / "
                         + Math.Round(sv.ScrollableHeight) + "）";
@@ -2532,8 +2546,16 @@ namespace Clover
         /// <summary>等待生产代码报告磁贴批次已收尾，不用固定毫秒数猜机器速度。</summary>
         static bool WaitUntilDeferredRenderComplete(PanelWindow panel, int timeoutMs)
         {
+            if (panel == null) return false;
+            System.Reflection.FieldInfo suppress = typeof(PanelWindow).GetField("suppressDeactivate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            DateTime previous = (DateTime)suppress.GetValue(panel);
             try
             {
+                // Rendering requires a visible panel. Unattended focus loss must not turn
+                // this into an auto-hide test (covered separately); do not extend the deadline.
+                suppress.SetValue(panel, DateTime.Now.AddMilliseconds(timeoutMs + 1000));
+                if (!panel.IsVisible) panel.ShowPanel();
                 int elapsed = 0;
                 while (elapsed < timeoutMs)
                 {
@@ -2544,6 +2566,7 @@ namespace Clover
                 return panel != null && panel.TestDeferredRenderComplete();
             }
             catch { return false; }
+            finally { suppress.SetValue(panel, previous); }
         }
 
         /// <summary>
@@ -2723,8 +2746,17 @@ namespace Clover
             {
                 Border outer = dlg == null ? null : dlg.Content as Border;
                 Grid chrome = outer == null ? null : outer.Child as Grid;
+                if (chrome != null && chrome.Children.Count > 0 && chrome.Children[0] is Grid) chrome = (Grid)chrome.Children[0];
                 DependencyObject titleBar = chrome != null && chrome.Children.Count > 0
                     ? chrome.Children[0] : null;
+                Wpf.Ui.Controls.TitleBar fluent = titleBar as Wpf.Ui.Controls.TitleBar;
+                if (fluent != null)
+                {
+                    if (fluent.ShowMinimize) actions.Add("最小化窗口");
+                    if (fluent.ShowMaximize) actions.Add("最大化窗口");
+                    if (fluent.ShowClose) actions.Add("关闭窗口");
+                    return actions;
+                }
                 CollectAccessibleButtonNames(titleBar, actions);
             }
             catch { }

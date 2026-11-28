@@ -8,11 +8,12 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace Clover
 {
-    // 保留套件名，验证取消固定后的统一常用，不再测试旧固定功能。
+    // Production common-page pinning, recent usage, ordering and control reuse.
     static class CommonPinTest
     {
         static int passed, failed;
@@ -105,7 +106,20 @@ namespace Clover
                 Check(!PanelWindow.IsCommonByUsage(fixture, 0, now), "缺少最后启动时间不冒充近期应用");
                 Check(!PanelWindow.IsCommonByUsage(null, 0, now), "空入口安全过滤");
                 Check(PanelWindow.CommonMenuFor(false, 3) == PanelWindow.CommonMenuAction.None,
-                    "旧固定状态不产生固定或取消固定菜单");
+                    "其它页不显示暂时移除动作");
+                Check(PanelWindow.CommonMenuFor(true, 3, true) == PanelWindow.CommonMenuAction.None,
+                    "固定项不提供容易误解的暂时移除动作");
+                Check(PanelWindow.CommonMenuFor(true, 3) == PanelWindow.CommonMenuAction.DismissRecent,
+                    "普通近期项保留暂时移除动作");
+                Check(CommonUsagePolicy.CanPin(fixture), "没有启动记录也能人工固定");
+                List<string> pins = new List<string>();
+                Check(CommonUsagePolicy.SetPinned(pins, "shell:AppsFolder\\Demo.App!App", true), "商店入口可按完整身份固定");
+                Check(!CommonUsagePolicy.SetPinned(pins, "SHELL:APPSFOLDER\\DEMO.APP!APP", true) && pins.Count == 1,
+                    "固定按完整路径忽略大小写去重");
+                Check(CommonUsagePolicy.SetPinned(pins, "shell:AppsFolder\\Other.App!App", true) && pins.Count == 2,
+                    "不同入口不按名字合并");
+                Check(CommonUsagePolicy.SetPinned(pins, "SHELL:APPSFOLDER\\DEMO.APP!APP", false) && pins.Count == 1,
+                    "取消固定只移除目标身份");
 
                 List<object> entries = new List<object>();
                 string[] paths = new string[7];
@@ -118,6 +132,9 @@ namespace Clover
                 File.WriteAllText(Path.Combine(root, "config", "apps.json"), new JavaScriptSerializer().Serialize(
                     new Dictionary<string, object> { { "apps", entries } }));
                 Settings settings = Settings.Load(root);
+                // Pinning tests do not analyze wallpaper. Keep the existing manual-theme
+                // assertions deterministic instead of allowing delayed automatic samples.
+                settings.AutoAppearance = false; settings.Theme = "light";
                 settings.PinnedCommon.Add(paths[2]);
                 settings.PinnedCommon.Add(paths[3]);
                 settings.PinnedCommon.Add(paths[4]);
@@ -153,6 +170,20 @@ namespace Clover
 
                 panel = new PanelWindow(root, null, Settings.Load(root));
                 panel.Width = panel.MinWidth; panel.Show(); panel.TestSwitchCategory("常用"); Wait(panel);
+                Check(panel.TestRenderedTileSnapshot().Count == 4 && panel.TestFirstRenderedPath() == paths[3],
+                    "旧有效固定恢复显示，过期和未启动项优先且近期项不重复");
+                Check(Tile(panel, paths[2]) == null && !panel.TestPinCommon(paths[2], true),
+                    "固定不能绕过低价值过滤或改分类");
+                Check(!panel.TestPinCommon(paths[5], true) && !panel.TestPinCommon(paths[6], true),
+                    "电脑类和隐藏应用不能固定");
+                Check(AutomationProperties.GetName(Tile(panel, paths[3])).Contains("已固定到常用")
+                    && Text(panel, "固定 2 项优先"), "固定项图钉有可读状态及窄窗说明");
+                SavePreview(panel, "common-pin-light.png");
+                Ui.ApplyTheme(Ui.ThemeMode.Dark); panel.UpdateLayout(); SavePreview(panel, "common-pin-dark.png");
+                Ui.ApplyTheme(Ui.ThemeMode.Light);
+                panel.TestPinCommon(paths[3], false); panel.TestPinCommon(paths[4], false);
+                Check(Tile(panel, paths[3]) == null && Tile(panel, paths[4]) == null,
+                    "取消过期或未启动项固定后自然退出常用");
                 Check(panel.TestClassificationOf(paths[2]) == AppRole.LowValue, "旧固定不覆盖低价值分类");
                 Check(panel.TestRenderedTileSnapshot().Count == 2 && panel.TestFirstRenderedPath() == paths[0],
                     "统一常用仅有近期用户应用，持续使用优先于单日高频");
@@ -225,6 +256,9 @@ namespace Clover
                 panel.Show(); panel.TestSwitchCategory("常用"); Wait(panel);
                 Check(Text(panel, "自动排序") && panel.TestFirstRenderedPath() == paths[0],
                     "恢复自动状态重启后保持");
+                TestPinInteractions(ref panel, root, paths);
+                TestSearchLifetime(panel);
+                TestIndependentPins(panel, root, paths[0]);
                 Ui.ApplyTheme(Ui.ThemeMode.Light);
                 Check(Ui.TileHover.Color.A < 255 && Ui.TilePressed.Color.A > Ui.TileHover.Color.A,
                     "浅色磁贴交互仍保持半透明");
@@ -242,6 +276,154 @@ namespace Clover
             }
             Console.WriteLine("通过 " + passed + " / 失败 " + failed);
             return failed == 0 ? 0 : 1;
+        }
+        static void SavePreview(PanelWindow panel, string name)
+        {
+            typeof(PanelWindow).GetField("suppressDeactivate", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(panel, DateTime.Now.AddMinutes(1));
+            panel.Show(); panel.Activate();
+            for (int i = 0; i < 3; i++)
+                Dispatcher.CurrentDispatcher.Invoke(new Action(delegate { }), DispatcherPriority.ApplicationIdle);
+            Ui.SetAutomaticPalette(null);
+            Ui.ApplyTheme(name.Contains("dark") ? Ui.ThemeMode.Dark : Ui.ThemeMode.Light);
+            panel.ApplyTheme();
+            FrameworkElement content = (FrameworkElement)panel.Content;
+            content.UpdateLayout();
+            RenderTargetBitmap bitmap = new RenderTargetBitmap((int)Math.Ceiling(content.ActualWidth),
+                (int)Math.Ceiling(content.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(content);
+            PngBitmapEncoder encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
+            using (FileStream stream = File.Create(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, name))) encoder.Save(stream);
+        }
+        static void TestIndependentPins(PanelWindow panel, string root, string ownerPath)
+        {
+            string exe = Path.Combine(root, "companion-hans.exe"); File.WriteAllBytes(exe, new byte[] { 1, 2 });
+            var definition = LaunchEntries.Save(root, new LaunchEntries.Entry { Owner = ownerPath, Name = "独立测试软件", Purpose = "汉化启动", Executable = exe, Directory = root }, null);
+            CatalogPreloader.Invalidate(); panel.RefreshCatalogQuiet(); panel.TestSwitchCategory(""); Wait(panel);
+            string identity = LaunchEntries.Identity(definition.Id);
+            Check(Tile(panel, identity) != null && Text(Tile(panel, identity), "汉化启动"), "独立入口磁贴明确呈现用途标识");
+            Check(panel.TestPinCommon(identity, true), "独立入口可直接固定到常用");
+            panel.TestSwitchCategory("常用"); Wait(panel);
+            Border original = Tile(panel, identity);
+            Check(original != null && UsageStore.Load(root).GetCount(identity) == 0, "独立固定无须启动历史且不运行应用");
+            definition.Purpose = "工作配置"; LaunchEntries.Save(root, definition, definition.Revision);
+            CatalogPreloader.Invalidate(); panel.RefreshCatalogQuiet(); Wait(panel);
+            Check(ReferenceEquals(original, Tile(panel, identity)) && Text(original, "工作配置"), "编辑用途原位更新磁贴，固定身份不变");
+            var catalog = (Catalog)typeof(PanelWindow).GetField("catalog", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(panel);
+            var app = catalog.Apps.Find(a => a.Path == ownerPath); string alias = ownerPath + ".alias"; app.AliasPaths.Add(alias);
+            var settings = (Settings)typeof(PanelWindow).GetField("settings", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(panel);
+            settings.PinnedCommon.RemoveAll(p => p == ownerPath); settings.PinnedCommon.Add(alias); settings.SaveChecked("pinnedCommon");
+            Check(panel.TestPinCommon(ownerPath, false) && !Settings.Load(root).PinnedCommon.Contains(alias), "合并别名固定可明确取消并持久保存");
+        }
+        static void TestPinInteractions(ref PanelWindow panel, string root, string[] paths)
+        {
+            Border recent = Tile(panel, paths[0]); MouseDown(recent);
+            MenuItem menu = panel.TestCommonPinMenu(paths[1]);
+            Check((string)menu.Header == "固定到常用" && menu.IsEnabled, "近期项使用原生固定菜单");
+            int usageBefore = UsageStore.Load(root).GetCount(paths[1]);
+            menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Check(panel.TestFirstRenderedPath() == paths[1] && ReferenceEquals(recent, Tile(panel, paths[0]))
+                && SelectedIndex(panel) == panel.TestRenderedIndexOfPath(paths[0]),
+                "真实菜单固定优先，复用磁贴且保留原选中");
+            Check(UsageStore.Load(root).GetCount(paths[1]) == usageBefore, "固定不伪造启动记录");
+            panel.TestPinCommon(paths[1].ToUpperInvariant(), true);
+            Check(Settings.Load(root).PinnedCommon.FindAll(p => string.Equals(p, paths[1], StringComparison.OrdinalIgnoreCase)).Count == 1,
+                "重复固定不产生多份持久记录");
+            panel.TestCommitDrag(panel.TestRenderedIndexOfPath(paths[0]), 0);
+            Check(panel.TestFirstRenderedPath() == paths[1], "普通项不能拖到固定项前面");
+            panel.TestCommitDrag(0, panel.TestRenderedTileSnapshot().Count);
+            Check(panel.TestFirstRenderedPath() == paths[1], "固定项不能拖入自动项区域");
+            panel.TestSwitchCategory(""); Wait(panel);
+            Border target = Tile(panel, paths[4]);
+            typeof(PanelWindow).GetMethod("ShowTileMenu", BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(panel, new object[] { typeof(PanelWindow).GetMethod("FindAppByPath", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Invoke(panel, new object[] { paths[4] }), target, true });
+            ContextMenu context = (ContextMenu)typeof(PanelWindow).GetField("activeTileMenu", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(panel);
+            MenuItem actualPin = null;
+            foreach (object item in context.Items)
+            {
+                MenuItem action = item as MenuItem;
+                if (action != null && (string)action.Header == "固定到常用") actualPin = action;
+            }
+            Check(context.IsOpen && context.Placement == System.Windows.Controls.Primitives.PlacementMode.Bottom
+                && actualPin != null && actualPin.IsEnabled, "实际键盘菜单显示可用固定入口");
+            context.IsOpen = false;
+            actualPin.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            panel.TestSwitchCategory("常用"); Wait(panel);
+            Check(Tile(panel, paths[4]) != null, "键盘菜单共用生产固定动作");
+            panel.TestCommitDrag(1, 0);
+            Check(panel.TestFirstRenderedPath() == paths[4], "固定项内部可手动排序");
+            panel.TestRestoreCommonAutoSort();
+            Check(panel.TestFirstRenderedPath() == paths[1] && Tile(panel, paths[4]) != null,
+                "恢复自动排序保留固定并恢复固定先后");
+            panel.TestDismissCommon(paths[1]);
+            Check(Tile(panel, paths[1]) != null, "暂时移除不会暗中解除固定");
+            panel.TestExpireCommon(paths[1]);
+            Check(Tile(panel, paths[1]) != null, "固定项不受72小时过期影响");
+            panel.TestClassification(paths[1], AppRole.Computer);
+            Check(Tile(panel, paths[1]) == null, "固定后改电脑类仍立即隐藏");
+            panel.TestClassification(paths[1], AppRole.User);
+            Check(Tile(panel, paths[1]) != null, "恢复用户类时保留人工固定意图");
+
+            string settingsFile = Path.Combine(root, "config", "settings.json");
+            string backup = settingsFile + ".pin-test-original";
+            File.Move(settingsFile, backup); Directory.CreateDirectory(settingsFile);
+            try
+            {
+                Check(!panel.TestPinCommon(paths[3], true) && Tile(panel, paths[3]) == null,
+                    "保存失败回滚内存与显示，不冒充固定成功");
+            }
+            finally { Directory.Delete(settingsFile); File.Move(backup, settingsFile); }
+            Check(!Settings.Load(root).PinnedCommon.Contains(paths[3]), "保存失败保留原配置");
+            panel.Close(); panel = new PanelWindow(root, null, Settings.Load(root));
+            panel.Width = panel.MinWidth; panel.Show(); panel.TestSwitchCategory("常用"); Wait(panel);
+            Check(panel.TestFirstRenderedPath() == paths[1] && Tile(panel, paths[4]) != null, "固定名单重启后保持");
+            Check(panel.TestTileMapConsistent(), "固定与重启后磁贴映射一致");
+            menu = panel.TestCommonPinMenu(paths[1]);
+            Check((string)menu.Header == "取消固定到常用", "已固定项菜单明确取消固定");
+            menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Check(Tile(panel, paths[1]) != null && !AutomationProperties.GetName(Tile(panel, paths[1])).Contains("已固定"),
+                "取消近期项固定仍留常用并清除状态标识");
+            panel.TestPinCommon(paths[4], false);
+            panel.TestSwitchCategory(""); Wait(panel);
+            menu = panel.TestCommonPinMenu(paths[3]);
+            menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            panel.TestSwitchCategory("常用"); Wait(panel);
+            Check(Tile(panel, paths[3]) != null && panel.TestFirstRenderedPath() == paths[3], "全部页可固定不近期应用到常用");
+            panel.TestPinCommon(paths[3], false);
+        }
+        static void TestSearchLifetime(PanelWindow panel)
+        {
+            using (System.Threading.ManualResetEvent entered = new System.Threading.ManualResetEvent(false))
+            using (System.Threading.ManualResetEvent release = new System.Threading.ManualResetEvent(false))
+            {
+                SearchResultList results = (SearchResultList)typeof(PanelWindow).GetField("searchResults", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(panel);
+                try
+                {
+                    SystemSearch.SetIndexBuilderForTest(delegate
+                    {
+                        entered.Set(); release.WaitOne(3000);
+                        return new List<SearchResult> { new SearchResult { Name = "测试后台查询", Path = "test.exe", Source = "测试" } };
+                    });
+                    panel.TestSetSearchText("测试后台查询");
+                    DateTime until = DateTime.UtcNow.AddSeconds(2);
+                    while (!entered.WaitOne(0) && DateTime.UtcNow < until)
+                    { Dispatcher.CurrentDispatcher.Invoke(new Action(delegate { }), DispatcherPriority.ApplicationIdle); System.Threading.Thread.Sleep(10); }
+                    Check(entered.WaitOne(0) && results.PendingQueriesForTest > 0, "实际面板搜索进入等待共享索引");
+                    panel.TestSwitchCategory("文件");
+                    Check(System.Threading.SpinWait.SpinUntil(delegate { return results.PendingQueriesForTest == 0; }, 1000), "切页取消正在等待的查询");
+                    release.Set();
+                    Check(System.Threading.SpinWait.SpinUntil(delegate { return SystemSearch.IndexedCount == 1; }, 1000), "切页不取消共用索引建设");
+                    panel.TestSwitchCategory("全部"); panel.TestSetSearchText("测试后台查询"); panel.HidePanel();
+                    System.Threading.Thread.Sleep(150); Dispatcher.CurrentDispatcher.Invoke(new Action(delegate { }), DispatcherPriority.ApplicationIdle);
+                    Check(results.ShownCount == 0 && results.PendingQueriesForTest == 0, "收起期间防抖不启动新的后台查询");
+                    panel.RefreshCatalogQuiet();
+                    Check(results.PendingQueriesForTest == 0, "后台扫描刷新隐藏面板不重启搜索");
+                    // Do not start deferred automatic appearance work in this search-only
+                    // fixture; the suite's final theme assertions use the existing brushes.
+                }
+                finally { release.Set(); SystemSearch.SetIndexBuilderForTest(null); }
+            }
         }
     }
 }

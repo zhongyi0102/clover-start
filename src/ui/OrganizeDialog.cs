@@ -65,7 +65,7 @@ namespace Clover
             this.onChanged = onChanged;
             this.current = initialTab;
 
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Workspace);
             dlg.Title = initialTab == Tab.Hidden ? AppBrand.Text("四叶草 · 已隐藏的应用") : AppBrand.Text("四叶草 · 桌面设置");
             dlg.Width = 560;
             dlg.Height = 700;
@@ -75,9 +75,7 @@ namespace Clover
             dlg.Owner = owner;
             dlg.Background = Ui.Bg;
             dlg.ResizeMode = ResizeMode.CanResize;
-            // 不占任务栏（这是配置对话框，一闪而过），所以自绘标题栏不会
-            // 提供最小化入口；否则最小化后任务栏没有图标，窗口无法找回。
-            dlg.ShowInTaskbar = false;
+            dlg.ShowInTaskbar = true;
             dlg.MinWidth = 460;
             dlg.MinHeight = 480;
 
@@ -119,14 +117,13 @@ namespace Clover
             Grid.SetRow(pageHost, 1);
             layout.Children.Add(pageHost);
 
-            // 配置窗口不占任务栏，统一使用只含「关闭」的项目标题栏；仍可
-            // 拖动和从边缘调整大小。
+            // 统一工作区标题栏，任务栏可找回。
             DialogChrome.UseCloseOnlyTitleBar(dlg, layout);
 
             // Esc：先清搜索，再关闭（不影响主面板）
-            dlg.PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            dlg.KeyDown += delegate(object s, KeyEventArgs e)
             {
-                if (e.Key != Key.Escape) return;
+                if (e.Handled || e.Key != Key.Escape) return;
 
                 try
                 {
@@ -291,7 +288,11 @@ namespace Clover
                 Border outer = content as Border;
                 Grid chrome = outer == null ? null : outer.Child as Grid;
                 if (chrome == null || chrome.Children.Count < 2) return null;
-                return chrome.Children[1] as Grid;
+                Grid overlay = chrome;
+                if (overlay.Children[0] is Grid) chrome = (Grid)overlay.Children[0];
+                ContentControl body = chrome.Children.Count > 1 ? chrome.Children[1] as ContentControl : null;
+                Grid pages = body == null ? null : body.Content as Grid;
+                return pages != null && pages.Children.Count > 0 ? pages.Children[0] as Grid : null;
             }
             catch { return null; }
         }
@@ -326,8 +327,17 @@ namespace Clover
             {
                 Border outer = dlg.Content as Border;
                 Grid chrome = outer == null ? null : outer.Child as Grid;
+                if (chrome != null && chrome.Children.Count > 0 && chrome.Children[0] is Grid) chrome = (Grid)chrome.Children[0];
                 DependencyObject titleBar = chrome != null && chrome.Children.Count > 0
                     ? chrome.Children[0] : null;
+                Wpf.Ui.Controls.TitleBar fluent = titleBar as Wpf.Ui.Controls.TitleBar;
+                if (fluent != null)
+                {
+                    if (fluent.ShowMinimize) actions.Add("最小化窗口");
+                    if (fluent.ShowMaximize) actions.Add("最大化窗口");
+                    if (fluent.ShowClose) actions.Add("关闭窗口");
+                    return actions;
+                }
                 CollectCaptionActions(titleBar, actions);
             }
             catch { }
@@ -352,7 +362,7 @@ namespace Clover
 
         public void Show()
         {
-            try { DialogChrome.Attach(dlg); dlg.ShowDialog(); }
+            try { AppWindows.ShowWorkspace("organize-" + current, dlg); }
             catch (Exception ex) { Ui.LogError(ex, "显示整理与隐藏窗口"); }
         }
     }

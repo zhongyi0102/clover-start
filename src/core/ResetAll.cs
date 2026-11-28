@@ -81,7 +81,7 @@ namespace Clover
             // ---------- 4. 移除开机自启（登录计划任务 + 旧快捷方式） ----------
             steps.Add(Do("移除开机自启", delegate
             {
-                Autostart.Result result = Autostart.Disable();
+                Autostart.Result result = Autostart.Remove();
                 if (!result.Success) throw new Exception(result.Message);
             }));
 

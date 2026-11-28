@@ -37,6 +37,7 @@ New-Item -ItemType Directory -Path $staging | Out-Null
 $resources = @('brand.png','brand.ico','brand-light.png','brand-dark.png','brand.svg','clover.png','clover.ico','background-a1.png','background-cyangray.png')
 $programFiles = @('app\CloverStart.exe') + @($resources | ForEach-Object { 'res\' + $_ })
 $documentation = @('VERSION','LICENSE','README.md','CHANGELOG.md','THIRD-PARTY-NOTICES.md','licenses\Apache-2.0.txt',
+    'licenses\WPF-UI-MIT.txt','licenses\DotNet-MIT.txt',
     'docs\PRODUCT-RULES.md','docs\UPGRADE.md','docs\RELEASE-CHECKLIST.md','tools\update.ps1',
     "docs\RELEASE-v$version.md")
 foreach ($relative in ($programFiles + $documentation)) {

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -11,7 +12,7 @@ using System.Windows.Media;
 namespace Clover
 {
     /// <summary>
-    /// 「设置」窗口：单页、纵向分区块。
+    /// 「设置」单例非模态窗口：分类导航、缓存页面与设置搜索。
     ///
     /// ── 为什么需要它 ──
     ///
@@ -56,15 +57,24 @@ namespace Clover
         CheckBox chkFullscreen;
         CheckBox chkHover;
         CheckBox chkAutostart;
+        TextBlock autostartStatus;
+        StartupRefreshBinding startupRefresh;
+        bool startupBusy, startupClosed, syncingStartup, startupWriting;
+        readonly Func<Autostart.State> readStartup;
+        readonly Func<bool, Task<Autostart.Result>> writeStartup;
         CheckBox chkHideTaskbar;
         CheckBox chkMiniTaskbar;
 
         TextBlock locationValue;
         TextBlock healthValue;
+        TextBlock hotkeyValue;
         TextBlock deskRootValue;
+        TextBlock deskOperationStatus;
+        Button deskChangeButton, deskResetButton;
         TextBlock statusValue;
         TextBlock hoverHint;
         ScrollViewer scroll;
+        SettingsNavigation navigation;
         Section pendingSection = Section.General;
 
         /// <summary>
@@ -88,15 +98,16 @@ namespace Clover
                 {
                     // 已有窗口 → 激活 + 定位，不重复创建
                     instance.pendingSection = section;
-                    instance.dlg.Activate();
+                    AppWindows.RestoreAndActivate(instance.dlg);
                     instance.ScrollToSection(section);
                     instance.RefreshValues();
                     return;
                 }
 
                 instance = new SettingsWindow(owner, settings, panel, baseDir, section);
-                instance.ShowDialog();
-                instance = null;
+                SettingsWindow opened = instance;
+                opened.dlg.Closed += delegate { if (instance == opened) instance = null; };
+                AppWindows.ShowWorkspace("settings", opened.dlg);
             }
             catch (Exception ex)
             {
@@ -107,12 +118,19 @@ namespace Clover
 
         SettingsWindow(TriggerWindow owner, Settings settings, PanelWindow panel,
             string baseDir, Section section)
+            : this(owner, settings, panel, baseDir, section, null, null) { }
+
+        internal SettingsWindow(TriggerWindow owner, Settings settings, PanelWindow panel,
+            string baseDir, Section section, Func<Autostart.State> readStartup, Func<bool, Task<Autostart.Result>> writeStartup)
         {
             this.owner = owner;
             this.settings = settings;
             this.panel = panel;
             this.baseDir = baseDir;
             this.pendingSection = section;
+            this.readStartup = readStartup ?? delegate { return Autostart.Inspect(Autostart.ExecutablePath(baseDir)); };
+            this.writeStartup = writeStartup ?? delegate(bool on) { return owner != null ? owner.SetAutostartPublicAsync(on)
+                : StartupManager.RunSta(delegate { return on ? Autostart.Enable(Autostart.ExecutablePath(baseDir)) : Autostart.Disable(); }); };
 
             BuildUi();
         }
@@ -121,9 +139,9 @@ namespace Clover
 
         void BuildUi()
         {
-            dlg = new Window();
+            dlg = AppWindows.Create(AppWindowKind.Workspace);
             dlg.Title = AppBrand.Text("四叶草 · 设置");
-            dlg.Width = 580;
+            dlg.Width = 860;
             dlg.Height = 740;
             dlg.FontFamily = Ui.YaHei;
             dlg.UseLayoutRounding = true;
@@ -133,10 +151,7 @@ namespace Clover
             dlg.Owner = owner;
             dlg.Background = Ui.Bg;
             dlg.ResizeMode = ResizeMode.CanResize;
-            // 不占任务栏（这是配置对话框，一闪而过）。
-            // 配合 DialogChrome.Attach 去掉最小化按钮 ——
-            // 否则最小化后任务栏没图标，窗口再也找不回来。
-            dlg.ShowInTaskbar = false;
+            dlg.ShowInTaskbar = true;
             dlg.MinWidth = 420;
             dlg.MinHeight = 400;
 
@@ -198,13 +213,31 @@ namespace Clover
 
             chkAutostart = MakeCheck("开机自启",
                 "登录 Windows 后自动启动归位。",
-                AutostartEnabled(),
-                delegate(bool on)
+                false,
+                async delegate(bool on)
                 {
-                    if (AutostartEnabled() != on) ToggleAutostart();
+                    if (!syncingStartup) await SetStartupAsync(on);
                 });
             chkAutostart.Margin = new Thickness(0, Ui.S.Xs, 0, 0);
             col.Children.Add(chkAutostart);
+            chkAutostart.IsEnabled = false;
+            autostartStatus = Ui.T("正在读取 Windows 启动状态…", 12, Ui.Sub);
+            autostartStatus.TextWrapping = TextWrapping.Wrap;
+            autostartStatus.Margin = new Thickness(Ui.S.Sm, 0, 0, Ui.S.Xs);
+            col.Children.Add(autostartStatus);
+            startupRefresh = new StartupRefreshBinding(dlg, RefreshStartupAsync, delegate { return startupBusy; });
+            dlg.Closed += delegate { startupClosed = true; startupRefresh.Dispose(); };
+            dlg.Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e)
+            { if (startupWriting) { e.Cancel = true; autostartStatus.Text = "正在修改并核对自启，请等待结果后关闭。"; } };
+
+            Button startupManager = SmallButton("启动项管理…", delegate
+            {
+                StartupManagerWindow.Open(dlg, delegate { startupRefresh.Request(); });
+            });
+            startupManager.HorizontalAlignment = HorizontalAlignment.Left;
+            startupManager.Margin = new Thickness(Ui.S.Sm, Ui.S.Xs, 0, Ui.S.Sm);
+            startupManager.ToolTip = "管理当前账户与机器级自启项目；不是只管理归位自身。";
+            col.Children.Add(startupManager);
 
             // ---------- 任务栏 ----------
             StackPanel taskbarHeader = SectionHeader("任务栏", null);
@@ -257,6 +290,7 @@ namespace Clover
             deskBtns.Margin = new Thickness(0, Ui.S.Xs, 0, 0);
 
             Button changeBtn = SmallButton("更改目录…", delegate { ChangeDeskRoot(); });
+            deskChangeButton = changeBtn;
             changeBtn.Margin = new Thickness(0, 0, Ui.S.Sm, Ui.S.Sm);
             deskBtns.Children.Add(changeBtn);
 
@@ -265,12 +299,17 @@ namespace Clover
             deskBtns.Children.Add(openBtn);
 
             Button resetBtn = SmallButton("恢复默认", delegate { ResetDeskRoot(); });
+            deskResetButton = resetBtn;
             resetBtn.Background = Brushes.Transparent;
             resetBtn.BorderThickness = new Thickness(0);
             resetBtn.Margin = new Thickness(0, 0, 0, Ui.S.Sm);
             deskBtns.Children.Add(resetBtn);
 
             col.Children.Add(deskBtns);
+            deskOperationStatus = Ui.T("", 12, Ui.Sub);
+            deskOperationStatus.TextWrapping = TextWrapping.Wrap;
+            deskOperationStatus.Visibility = Visibility.Collapsed;
+            col.Children.Add(deskOperationStatus);
 
             // ---------- 维护 ----------
             StackPanel maintHeader = SectionHeader("维护与诊断", null);
@@ -299,6 +338,12 @@ namespace Clover
             locationValue.TextWrapping = TextWrapping.Wrap;
             locationValue.TextTrimming = TextTrimming.None;
             diagnosticRows.Children.Add(locRow);
+
+            Grid hotkeyRow = InfoRow("全局快捷键", out hotkeyValue,
+                delegate { CopyText(hotkeyValue.Text); });
+            hotkeyValue.TextWrapping = TextWrapping.Wrap;
+            hotkeyValue.TextTrimming = TextTrimming.None;
+            diagnosticRows.Children.Add(hotkeyRow);
 
             // 运行状态
             Grid healthRow = InfoRow("运行状态", out healthValue,
@@ -334,14 +379,13 @@ namespace Clover
             rollbackHint.Margin = new Thickness(0, Ui.S.Sm, 0, 0);
             col.Children.Add(rollbackHint);
 
-            scroll.Content = col;
+            navigation = new SettingsNavigation(dlg, col, sectionAnchors, scroll);
 
-            // 设置窗口不占任务栏，与“外观”“整理与隐藏”共用只含「关闭」的
-            // 项目标题栏；仍可拖动和从边缘调整大小。
+            // 共用成熟工作区标题栏，支持任务栏找回和系统窗口操作。
             Grid body = new Grid();
             body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            body.Children.Add(scroll);
+            body.Children.Add(navigation.Root);
             Border footer = new Border { BorderBrush = Ui.Line, BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(Ui.S.Xl, Ui.S.Md, Ui.S.Xl, Ui.S.Md) };
             footer.Child = Ui.T("修改即时生效", 12, Ui.Sub);
@@ -350,10 +394,7 @@ namespace Clover
             DialogChrome.UseCloseOnlyTitleBar(dlg, body);
 
             // Esc 关闭
-            dlg.PreviewKeyDown += delegate(object s, KeyEventArgs e)
-            {
-                if (e.Key == Key.Escape) { dlg.Close(); e.Handled = true; }
-            };
+            AppWindows.Escape(dlg, delegate { return navigation.HandleEscape(); });
 
             dlg.Loaded += delegate
             {
@@ -672,21 +713,9 @@ namespace Clover
         {
             try
             {
-                double scaleX = SystemParameters.PrimaryScreenWidth / System.Windows.Forms.Screen.PrimaryScreen.Bounds.Width;
-                double scaleY = SystemParameters.PrimaryScreenHeight / System.Windows.Forms.Screen.PrimaryScreen.Bounds.Height;
-                IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(dlg).Handle;
-                System.Windows.Forms.Screen monitor = hwnd != IntPtr.Zero
-                    ? System.Windows.Forms.Screen.FromHandle(hwnd)
-                    : (dlg.WindowStartupLocation == WindowStartupLocation.Manual
-                        && !double.IsNaN(dlg.Left) && !double.IsNaN(dlg.Top)
-                        ? System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(
-                            (int)((dlg.Left + dlg.Width / 2) / scaleX), (int)((dlg.Top + dlg.Height / 2) / scaleY)))
-                        : (owner != null
-                            ? System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(owner).Handle)
-                            : System.Windows.Forms.Screen.PrimaryScreen));
-                System.Drawing.Rectangle area = monitor.WorkingArea;
-                double maxWidth = Math.Max(1, area.Width * scaleX - Ui.S.Lg);
-                double maxHeight = Math.Max(1, area.Height * scaleY - Ui.S.Lg);
+                Rect area = WindowPos.WorkAreaDip(dlg);
+                double maxWidth = Math.Max(1, area.Width);
+                double maxHeight = Math.Max(1, area.Height);
                 dlg.MinWidth = Math.Min(420, maxWidth);
                 dlg.MinHeight = Math.Min(400, maxHeight);
                 dlg.MaxWidth = maxWidth;
@@ -708,24 +737,42 @@ namespace Clover
             catch { return false; }
         }
 
-        void ToggleAutostart()
+        internal CheckBox TestAutostart { get { return chkAutostart; } }
+        internal string TestStartupStatus { get { return autostartStatus.Text; } }
+        internal Window TestDialog { get { return dlg; } }
+        internal async Task RefreshStartupAsync()
         {
+            if (startupClosed || startupBusy) return;
+            startupBusy = true; chkAutostart.IsEnabled = false;
             try
             {
-                Autostart.Result result = owner != null
-                    ? owner.ToggleAutostartPublic()
-                    : (AutostartEnabled()
-                        ? Autostart.Disable()
-                        : Autostart.Enable(Autostart.ExecutablePath(baseDir)));
-                // 菜单与窗口同步：重读真实状态
-                if (chkAutostart != null)
-                {
-                    bool on = AutostartEnabled();
-                    chkAutostart.IsChecked = on;
-                }
-                if (!result.Success) Ui.Log("开机自启切换失败：" + result.Message);
+                Autostart.State state = await StartupManager.RunSta(readStartup);
+                if (startupClosed) return;
+                syncingStartup = true;
+                try { chkAutostart.IsChecked = state.Enabled; } finally { syncingStartup = false; }
+                autostartStatus.Text = state.Known ? (state.Enabled ? "已启用 · " + state.Mode : "已禁用／未设置")
+                    + (string.IsNullOrEmpty(state.ConfigurationIssue) ? "" : "\n" + state.ConfigurationIssue)
+                    : "状态未知：" + state.Error + "；请核对，未修改系统配置。";
+                chkAutostart.ToolTip = autostartStatus.Text;
+                chkAutostart.IsEnabled = state.Known;
             }
-            catch (Exception ex) { Ui.LogError(ex, "切换开机自启"); }
+            catch (Exception ex) { if (!startupClosed) autostartStatus.Text = "状态未知：" + ex.Message; }
+            finally { startupBusy = false; if (!startupClosed) startupRefresh.Resume(); }
+        }
+
+        async Task SetStartupAsync(bool enabled)
+        {
+            if (startupBusy || startupClosed) return;
+            startupBusy = true; chkAutostart.IsEnabled = false; autostartStatus.Text = "正在核对并修改归位自启…";
+            startupWriting = true;
+            string error = null;
+            try { Autostart.Result result = await writeStartup(enabled); if (!result.Success) error = result.Message; }
+            catch (Exception ex) { error = ex.Message; }
+            finally { startupBusy = false; startupWriting = false; }
+            if (startupClosed) return;
+            await RefreshStartupAsync();
+            if (error != null) autostartStatus.Text += "\n" + error;
+            startupRefresh.Resume();
         }
 
         void SetHideTaskbar(bool on)
@@ -770,6 +817,8 @@ namespace Clover
                     locationValue.Text = BuildLocationDisplay();
                 if (healthValue != null)
                     healthValue.Text = BuildHealthSummary();
+                if (hotkeyValue != null)
+                    hotkeyValue.Text = BuildHotkeyStatus();
                 if (statusValue != null)
                 {
                     bool required = owner != null ? owner.HideTaskbar : settings.EffectiveHideTaskbar;
@@ -779,7 +828,7 @@ namespace Clover
                 }
 
                 // 同步两个与菜单共用的开关
-                if (chkAutostart != null) chkAutostart.IsChecked = AutostartEnabled();
+                if (startupRefresh != null) startupRefresh.Request();
                 if (chkMiniTaskbar != null) chkMiniTaskbar.IsChecked = settings.MiniTaskbar;
                 if (chkHideTaskbar != null) chkHideTaskbar.IsChecked = settings.HideTaskbar;
                 if (deskRootValue != null)
@@ -809,10 +858,11 @@ namespace Clover
         }
 
         /// <summary>「更改…」：选目录 → 交给 panel 校验 / 盘点 / 三选一 / 迁移。</summary>
-        void ChangeDeskRoot()
+        async void ChangeDeskRoot()
         {
             try
             {
+                if (panel != null && panel.DeskTransferPending) return;
                 if (panel == null)
                 {
                     MessageBox.Show(dlg, "主面板还没准备好，稍后再试。", AppBrand.Text("四叶草 · 桌面收纳"),
@@ -833,7 +883,8 @@ namespace Clover
                     return;
                 }
 
-                string err = panel.ChangeDeskRoot(dlg, picked);
+                string err = await RunDeskRootChange(picked);
+                if (!dlg.IsVisible || ErrorLog.ShuttingDown) return;
                 if (err == null) return;            // 用户取消了三选一，不必提示
 
                 if (err.Length == 0)
@@ -862,6 +913,8 @@ namespace Clover
 
                 if (!Directory.Exists(root))
                 {
+                    if (panel != null && (panel.DeskStorageReadOnly || panel.DeskTransferPending))
+                    { MessageBox.Show(dlg, "目录迁移中或待核对，不自动创建缺失目录。", AppBrand.Text("四叶草")); return; }
                     Directory.CreateDirectory(root);
                 }
                 System.Diagnostics.Process.Start("explorer.exe", "\"" + root + "\"");
@@ -892,11 +945,12 @@ namespace Clover
         }
 
         /// <summary>与 ChangeDeskRoot 相同，但目标目录已确定（「恢复默认」用）。</summary>
-        void ChangeDeskRootTo(string target)
+        async void ChangeDeskRootTo(string target)
         {
             try
             {
                 if (panel == null) return;
+                if (panel.DeskTransferPending) return;
 
                 DeskRootChange.Check pre = DeskRootChange.Validate(target, CurrentDeskRoot());
                 if (!pre.Ok)
@@ -906,7 +960,8 @@ namespace Clover
                     return;
                 }
 
-                string err = panel.ChangeDeskRoot(dlg, target);
+                string err = await RunDeskRootChange(target);
+                if (!dlg.IsVisible || ErrorLog.ShuttingDown) return;
                 if (err == null) return;
 
                 if (err.Length == 0)
@@ -923,6 +978,23 @@ namespace Clover
                 }
             }
             catch (Exception ex) { Ui.LogError(ex, "更改桌面存放目录"); }
+        }
+
+        async System.Threading.Tasks.Task<string> RunDeskRootChange(string target)
+        {
+            deskChangeButton.IsEnabled = deskResetButton.IsEnabled = false;
+            deskOperationStatus.Text = "正在盘点／迁移…内容在后台核对，请勿重复操作";
+            deskOperationStatus.Visibility = Visibility.Visible;
+            try
+            {
+                string result = await panel.ChangeDeskRoot(dlg, target);
+                if (dlg.IsVisible && !ErrorLog.ShuttingDown)
+                {
+                    deskOperationStatus.Text = result == "" ? "存放目录已更新" : result == null ? "已取消，存放目录未改变" : result;
+                }
+                return result;
+            }
+            finally { if (dlg.IsVisible && !ErrorLog.ShuttingDown) deskChangeButton.IsEnabled = deskResetButton.IsEnabled = true; }
         }
 
         /// <summary>系统自带选目录对话框，从当前存放目录的位置打开。</summary>
@@ -1016,6 +1088,13 @@ namespace Clover
             catch { return "读取失败"; }
         }
 
+        string BuildHotkeyStatus()
+        {
+            return owner == null
+                ? TriggerWindow.FormatHotkeyStatus(false, 0)
+                : owner.HotkeyStatus;
+        }
+
         /// <summary>读崩溃计数（crash-guard.json 的 crashes 数组长度）。</summary>
         int ReadCrashCount()
         {
@@ -1076,6 +1155,9 @@ namespace Clover
                 sb.AppendLine("【运行状态】");
                 sb.AppendLine(BuildHealthDetail());
                 sb.AppendLine();
+                sb.AppendLine("【全局快捷键】");
+                sb.AppendLine("  " + BuildHotkeyStatus());
+                sb.AppendLine();
                 sb.AppendLine("【设置】");
                 sb.AppendLine("  主题：" + settings.Theme);
                 sb.AppendLine("  开机自启：" + AutostartEnabled());
@@ -1118,7 +1200,8 @@ namespace Clover
                     : ((Guard.IsRunning || WatchdogRunning()) ? "运行中" : "正在启动");
                 return "  " + BuildHealthSummary() + "\r\n"
                     + "  安全模式：" + (Settings.SafeModeActive ? "是" : "否") + "\r\n"
-                    + "  看门狗：" + watchdog;
+                    + "  看门狗：" + watchdog + "\r\n"
+                    + "  全局快捷键：" + BuildHotkeyStatus();
             }
             catch { return "  读取失败"; }
         }
@@ -1131,24 +1214,31 @@ namespace Clover
 
         void CopyText(string text)
         {
-            try
+            if (string.IsNullOrEmpty(text)) return;
+            string error;
+            if (!ClipboardService.TrySetText(text, out error))
             {
-                if (string.IsNullOrEmpty(text)) return;
-                Clipboard.SetText(text);
+                Ui.LogError(new InvalidOperationException(error), "复制诊断信息");
+                MessageBox.Show(dlg, error, AppBrand.Text("四叶草 · 复制失败"),
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
             }
-            catch (Exception ex) { Ui.LogError(ex, "复制诊断信息"); }
         }
 
         void CopyAllDiagnostics()
         {
-            try
+            string all = BuildAllDiagnostics();
+            string error;
+            if (ClipboardService.TrySetText(all, out error))
             {
-                string all = BuildAllDiagnostics();
-                Clipboard.SetText(all);
                 MessageBox.Show(dlg, "诊断信息已复制到剪贴板。", AppBrand.Text("四叶草 · 设置"),
                     MessageBoxButton.OK, MessageBoxImage.Information);
             }
-            catch (Exception ex) { Ui.LogError(ex, "复制全部诊断信息"); }
+            else
+            {
+                Ui.LogError(new InvalidOperationException(error), "复制全部诊断信息");
+                MessageBox.Show(dlg, error, AppBrand.Text("四叶草 · 复制失败"),
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         void DoRollback()
@@ -1179,6 +1269,7 @@ namespace Clover
 
         void ScrollToSection(Section section)
         {
+            if (navigation != null) { navigation.Select(section); return; }
             try
             {
                 if (scroll == null) return;
@@ -1231,12 +1322,6 @@ namespace Clover
             {
                 try { if (anchor != null) anchor.BringIntoView(); } catch { }
             }
-        }
-
-        void ShowDialog()
-        {
-            try { DialogChrome.Attach(dlg); dlg.ShowDialog(); }
-            catch (Exception ex) { Ui.LogError(ex, "显示设置窗口"); }
         }
 
         // ========== 测试钩子 ==========

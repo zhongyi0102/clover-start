@@ -47,6 +47,7 @@ namespace Clover
 
         public StartButtonWindow()
         {
+            AppWindows.Register(this, AppWindowKind.Overlay);
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;

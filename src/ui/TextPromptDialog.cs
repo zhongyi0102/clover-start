@@ -23,13 +23,13 @@ namespace Clover
         /// </summary>
         public static string Ask(Window owner, string title, string label, string initial)
         {
-            Window dlg = new Window();
+            Window dlg = AppWindows.Create(AppWindowKind.Confirmation);
             string result = null;
 
             try
             {
                 dlg.WindowStyle = WindowStyle.None;
-                dlg.AllowsTransparency = true;
+                dlg.AllowsTransparency = false;
                 dlg.Background = Brushes.Transparent;
                 dlg.ResizeMode = ResizeMode.NoResize;
                 dlg.ShowInTaskbar = false;
@@ -118,7 +118,7 @@ namespace Clover
                     box.SelectAll();
                 };
 
-                dlg.ShowDialog();
+                DialogChrome.Attach(dlg); dlg.ShowDialog();
             }
             catch (Exception ex)
             {
@@ -142,12 +142,12 @@ namespace Clover
         public static bool Confirm(Window owner, string title, string message, string okText = "确定", bool destructive = false)
         {
             bool result = false;
-            Window dlg = new Window();
+            Window dlg = AppWindows.Create(AppWindowKind.Confirmation);
 
             try
             {
                 dlg.WindowStyle = WindowStyle.None;
-                dlg.AllowsTransparency = true;
+                dlg.AllowsTransparency = false;
                 dlg.Background = Brushes.Transparent;
                 dlg.ResizeMode = ResizeMode.NoResize;
                 dlg.ShowInTaskbar = false;
@@ -215,7 +215,7 @@ namespace Clover
 
                 dlg.Loaded += delegate { try { (destructive ? cancel : ok).Focus(); } catch { } };
 
-                dlg.ShowDialog();
+                DialogChrome.Attach(dlg); dlg.ShowDialog();
             }
             catch (Exception ex)
             {

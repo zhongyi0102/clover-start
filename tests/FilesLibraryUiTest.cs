@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -30,6 +31,23 @@ namespace Clover
         static void Pump()
         {
             Dispatcher.CurrentDispatcher.Invoke(new Action(delegate { }), DispatcherPriority.ApplicationIdle);
+        }
+        static T ClipboardRetry<T>(Func<T> action)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { return action(); }
+                catch (COMException ex)
+                {
+                    if (unchecked((uint)ex.ErrorCode) != 0x800401D0u || attempt >= 9) throw;
+                    System.Threading.Thread.Sleep(20);
+                    Pump();
+                }
+            }
+        }
+        static void ClipboardRetry(Action action)
+        {
+            ClipboardRetry(delegate { action(); return true; });
         }
         static void Wait(FilesTabView view, TextBlock notice)
         {
@@ -101,9 +119,27 @@ namespace Clover
             Window window = null;
             PanelWindow panel = null;
             FilesTabView view = null;
-            IDataObject previousClipboard = Clipboard.GetDataObject();
+            IDataObject previousClipboard = ClipboardRetry(delegate { return Clipboard.GetDataObject(); });
             try
             {
+                int attempts = 0, delays = 0;
+                string clipboardError;
+                bool clipboardOk = ClipboardService.TryWrite(delegate
+                {
+                    attempts++;
+                    if (attempts < 3) throw new COMException("busy", unchecked((int)0x800401D0));
+                }, delegate(int ms) { if (ms == ClipboardService.RetryDelayMs) delays++; }, out clipboardError);
+                Check(clipboardOk && attempts == 3 && delays == 2 && clipboardError == null,
+                    "剪贴板占用仅做有限重试并可恢复");
+                attempts = 0;
+                clipboardOk = ClipboardService.TryWrite(delegate
+                {
+                    attempts++;
+                    throw new COMException("bad", unchecked((int)0x80004005));
+                }, delegate(int ms) { delays++; }, out clipboardError);
+                Check(!clipboardOk && attempts == 1 && clipboardError.Contains("写入剪贴板失败"),
+                    "非占用错误立即返回准确失败，不误报已复制");
+                TestIconWorker();
                 Ui.ApplyTheme(Ui.ThemeMode.Light);
                 for (int i = 0; i < 530; i++) File.WriteAllText(Path.Combine(first, "file" + i.ToString("D4") + ".txt"), "x");
                 File.WriteAllText(Path.Combine(first, "最后报告.pdf"), "pdf");
@@ -184,7 +220,7 @@ namespace Clover
                 Click(ButtonWithTag(exts, "file-mode:All"));
                 view.ApplyFilter(""); view.HandleKey(Key.A, ModifierKeys.Control);
                 view.HandleKey(Key.C, ModifierKeys.Control);
-                System.Collections.Specialized.StringCollection keyboardCopy = Clipboard.GetFileDropList();
+                System.Collections.Specialized.StringCollection keyboardCopy = ClipboardRetry(delegate { return Clipboard.GetFileDropList(); });
                 string folderPath = Path.Combine(first, "文件夹");
                 Check(keyboardCopy.Count == view.TestSelectedCount() && keyboardCopy.Contains(folderPath),
                     "Ctrl+C复制当前选中集合，包含文件夹");
@@ -192,8 +228,9 @@ namespace Clover
                 ContextMenu copyMenu = Get<ContextMenu>(view, "activeItemMenu");
                 copyMenu.IsOpen = false;
                 MenuAction(copyMenu, "复制文件").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                Check(Clipboard.GetFileDropList().Count == keyboardCopy.Count
-                    && Clipboard.GetFileDropList().Contains(folderPath), "菜单关闭后正常复制仍执行，与Ctrl+C相同");
+                System.Collections.Specialized.StringCollection menuCopy = ClipboardRetry(delegate { return Clipboard.GetFileDropList(); });
+                Check(menuCopy.Count == keyboardCopy.Count
+                    && menuCopy.Contains(folderPath), "菜单关闭后正常复制仍执行，与Ctrl+C相同");
                 Check(view.TestRowCount() == 2, "切回全部保留后缀选择：文件夹加PDF");
                 Click(ButtonWithTag(exts, "pdf"));
                 Click(ButtonWithTag(list, "file-load-more"));
@@ -255,6 +292,18 @@ namespace Clover
                 view.TestSetSources(new List<string> { first }); view.ApplyFilter("file000"); view.Refresh(true);
                 view.OnLeave(); Pump(); view.OnEnter(); view.Refresh(false); Wait(view, notice);
                 Check(view.TestRowCount() == 10, "首次扫描切页取消后，快速返回不会复用过期快照");
+                Border survivor = Row(view, Path.Combine(first, "file0001.txt"));
+                view.HandleKey(Key.A, ModifierKeys.Control);
+                FileScanner.Entry removed = Get<FileScanner.Result>(view, "cached").Items.Find(item => item.Path.EndsWith("file0000.txt"));
+                File.Delete(removed.Path); // Only this test's temporary source, simulating a successful receipt.
+                Invoke(view, "FinishDelete", new List<FileScanner.Entry> { removed }, 0, 1, true);
+                Wait(view, notice); Pump();
+                Check(view.TestSelectedCount() == 9 && ReferenceEquals(survivor, Row(view, Path.Combine(first, "file0001.txt"))),
+                    "部分删除保留其余多选与文件行身份");
+                UndoBar receiptUndo = Get<UndoBar>(view, "undoBar");
+                Check(receiptUndo != null && receiptUndo.IsVisible
+                    && Get<TextBlock>(receiptUndo, "message").Text.Contains("file0000.txt"), "撤销提示只包含确认完成的目标");
+                File.WriteAllText(removed.Path, "x"); receiptUndo.Hide();
                 view.TestSetSources(new List<string> { first }); view.ApplyFilter(""); view.Refresh(true);
                 view.TestSetSources(new List<string> { second }); view.Refresh(true); Wait(view, notice);
                 Check(view.TestRowCount() == 0 && notice.Text.Contains(second), "快速换来源丢弃过期扫描结果");
@@ -307,6 +356,10 @@ namespace Clover
                 Check(panelFiles.TestSelectedCount() == 2 && Current(panelFiles).Name == "file0001.txt",
                     "Shift反向移动收缩范围，当前操作目标同步");
                 CancelBatchDelete(panelFiles, 2);
+                typeof(FilesTabView).GetField("rowDragStarted", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(panelFiles, true);
+                panelKept.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                    { RoutedEvent = UIElement.MouseLeftButtonUpEvent });
+                Check(panelFiles.TestSelectedCount() == 2, "多选拖动后松手不会缩成单选");
                 Check(File.Exists(Path.Combine(first, "file0000.txt")) && File.Exists(Path.Combine(first, "file0001.txt")),
                     "取消两项删除不改变临时来源文件");
                 for (int i = 0; i < 3; i++) panelFiles.HandleKey(Key.Down, ModifierKeys.Shift);
@@ -384,18 +437,18 @@ namespace Clover
                     "点击底部刷新保留搜索和列表行");
                 panelKept.Focus(); panelFiles.HandleKey(Key.Apps, ModifierKeys.None);
                 ContextMenu staleMenu = Get<ContextMenu>(panelFiles, "activeItemMenu");
-                Clipboard.SetText("stale-file-menu-sentinel");
+                ClipboardRetry(delegate { Clipboard.SetText("stale-file-menu-sentinel"); });
                 panelFiles.ApplyFilter("file0009");
                 Check(!staleMenu.IsOpen && panelFiles.TestSelectedCount() == 1, "筛选关闭旧文件菜单且保留仍可见选择");
                 MenuAction(staleMenu, "复制文件").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                Check(Clipboard.ContainsText() && Clipboard.GetText() == "stale-file-menu-sentinel",
+                Check(ClipboardRetry(delegate { return Clipboard.GetText(); }) == "stale-file-menu-sentinel",
                     "旧文件菜单不能改为复制筛选后剩下的项目");
                 panelFiles.ApplyFilter("file000");
                 panelKept.Focus(); panelFiles.HandleKey(Key.Apps, ModifierKeys.None);
                 ContextMenu leavingMenu = Get<ContextMenu>(panelFiles, "activeItemMenu");
                 panelFiles.OnLeave();
                 MenuAction(leavingMenu, "复制路径").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                Check(!leavingMenu.IsOpen && Clipboard.GetText() == "stale-file-menu-sentinel",
+                Check(!leavingMenu.IsOpen && ClipboardRetry(delegate { return Clipboard.GetText(); }) == "stale-file-menu-sentinel",
                     "离开文件页关闭菜单，旧复制路径回调失效");
                 panelFiles.OnEnter();
                 panel.TestSwitchCategory(""); Pump();
@@ -435,7 +488,7 @@ namespace Clover
             catch (Exception ex) { Check(false, ex.ToString()); }
             finally
             {
-                try { if (previousClipboard != null) Clipboard.SetDataObject(previousClipboard, true); else Clipboard.Clear(); }
+                try { ClipboardRetry(delegate { if (previousClipboard != null) Clipboard.SetDataObject(previousClipboard, true); else Clipboard.Clear(); }); }
                 catch { }
                 if (view != null) view.Dispose();
                 if (panel != null) panel.Close();
@@ -446,6 +499,38 @@ namespace Clover
             }
             Console.WriteLine("通过 " + passed + " / 失败 " + failed);
             return failed == 0 ? 0 : 1;
+        }
+
+        static void TestIconWorker()
+        {
+            using (System.Threading.ManualResetEvent entered = new System.Threading.ManualResetEvent(false))
+            using (System.Threading.ManualResetEvent release = new System.Threading.ManualResetEvent(false))
+            using (System.Threading.ManualResetEvent finished = new System.Threading.ManualResetEvent(false))
+            {
+                int calls = 0, callbacks = 0; bool sta = false;
+                FileIconWorker worker = new FileIconWorker(delegate(string key)
+                {
+                    System.Threading.Interlocked.Increment(ref calls);
+                    sta = System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA;
+                    entered.Set(); release.WaitOne(2000); finished.Set(); return null;
+                }, 100);
+                worker.Enqueue("blocked", delegate { System.Threading.Interlocked.Increment(ref callbacks); });
+                Check(entered.WaitOne(1000), "图标夹具进入阻塞Shell调用");
+                worker.Enqueue("blocked", delegate { System.Threading.Interlocked.Increment(ref callbacks); });
+                worker.Enqueue("queued", delegate { System.Threading.Interlocked.Increment(ref callbacks); });
+                Check(System.Threading.SpinWait.SpinUntil(delegate { return callbacks == 3; }, 1500), "图标超时结束当前、合并与排队回调");
+                worker.Enqueue("later", delegate { System.Threading.Interlocked.Increment(ref callbacks); });
+                Check(callbacks == 4 && calls == 1 && sta, "卡住队列不再追加或重建线程，仍使用STA");
+                release.Set(); Check(finished.WaitOne(1000), "测试阻塞可释放，不遗留卡住夹具");
+                System.Threading.Thread.Sleep(30);
+                Check(callbacks == 4, "迟到图标结果不会重复调用或覆盖兜底");
+            }
+            int completed = 0;
+            FileIconWorker resilient = new FileIconWorker(delegate(string key)
+            { if (key == "bad") throw new InvalidOperationException(); return null; }, 1000);
+            resilient.Enqueue("bad", delegate { System.Threading.Interlocked.Increment(ref completed); });
+            resilient.Enqueue("good", delegate { System.Threading.Interlocked.Increment(ref completed); });
+            Check(System.Threading.SpinWait.SpinUntil(delegate { return completed == 2; }, 1500), "单个图标异常不堵住后续队列");
         }
 
         static Image Icon(Border row)

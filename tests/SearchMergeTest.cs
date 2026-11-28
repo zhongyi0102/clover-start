@@ -299,7 +299,17 @@ namespace Clover
             Catalog cat = null;
             if (root != null)
             {
-                try { cat = Catalog.Load(root); } catch { }
+                string isolated = Path.Combine(Path.GetTempPath(), "clover-search-snapshot-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(Path.Combine(isolated, "config"));
+                try
+                {
+                    // Catalog.Load may migrate/persist. Never run it against user config.
+                    foreach (string name in new[] { "apps.json", "registry-apps.json", "store-apps.json", "launch-entries.json" })
+                    { string source = Path.Combine(root, "config", name); if (File.Exists(source)) File.Copy(source, Path.Combine(isolated, "config", name)); }
+                    cat = Catalog.Load(isolated);
+                }
+                catch { }
+                finally { if (!Path.GetFullPath(isolated).StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(); Directory.Delete(isolated, true); }
             }
 
             if (cat == null || cat.Apps.Count == 0)
@@ -339,19 +349,20 @@ namespace Clover
                 List<SearchResult> extra = SystemSearch.Instant(q);
                 List<SearchResult> merged = Merge(main, extra, q, 60);
 
-                // 同名重复检查
+                // Identity is unique; genuine same-name catalog entries are allowed.
                 Dictionary<string, int> cnt = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 foreach (SearchResult r in merged)
                 {
-                    string k = NameMatch.Normalize(r.Name ?? "");
+                    string k = r.Path ?? "";
                     if (k.Length == 0) continue;
                     if (cnt.ContainsKey(k)) cnt[k]++; else cnt[k] = 1;
                 }
                 int dup = 0;
                 foreach (KeyValuePair<string, int> kv in cnt) if (kv.Value > 1) dup++;
 
-                Check(dup == 0, "★「" + q + "」合并后无同名重复",
+                Check(dup == 0, "★「" + q + "」合并后无重复身份",
                     "共 " + merged.Count + " 条，重复 " + dup);
+                if (main.Count <= 60) Check(main.TrueForAll(item => merged.Exists(result => result.Path == item.Path)), "真实不同用途的主入口不被同名去重吞掉：" + q);
 
                 // 主结果不被挤掉
                 if (main.Count > 0 && main.Count <= 60)
