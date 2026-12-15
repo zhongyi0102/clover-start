@@ -54,6 +54,7 @@ namespace Clover
         /// <summary>迁移前的盘点：会搬几个桌面、几个文件。</summary>
         public class Plan
         {
+            internal string TargetVolume;
             /// <summary>原目录里真实存在的桌面（目录名）。</summary>
             public List<string> Desks = new List<string>();
 
@@ -115,6 +116,12 @@ namespace Clover
 
                 string full = Path.GetFullPath(raw).TrimEnd('\\', '/');
                 c.Full = full;
+                if (full.Length <= 2 || FileOps.CheckPathSafety(full) != FileOps.PathSafety.Safe)
+                {
+                    c.Verdict = Verdict.CannotCreate;
+                    c.Message = "请选择磁盘中的普通文件夹。磁盘根目录、链接或无法读取的路径不能用作收纳位置。";
+                    return c;
+                }
 
                 if (File.Exists(full))
                 {
@@ -279,6 +286,9 @@ namespace Clover
         { return Migrate(oldRoot, newRoot, deskNames, null); }
 
         public static Result Migrate(string oldRoot, string newRoot, IEnumerable<string> deskNames, string baseDir)
+        { return Migrate(oldRoot, newRoot, deskNames, baseDir, null, null); }
+
+        internal static Result Migrate(string oldRoot, string newRoot, IEnumerable<string> deskNames, string baseDir, string oldVolume, string newVolume)
         {
             Result r = new Result();
             FileOperationLifetime.Scope scope = null;
@@ -288,6 +298,11 @@ namespace Clover
                 scope = FileOperationLifetime.Enter("迁移目录 " + oldRoot + " → " + newRoot);
                 if (string.IsNullOrEmpty(oldRoot) || string.IsNullOrEmpty(newRoot) || deskNames == null)
                     return r;
+                oldVolume = oldVolume ?? DeskStorage.Volume(oldRoot);
+                newVolume = newVolume ?? DeskStorage.Volume(newRoot);
+                DeskStorage.RequireDirectory(oldRoot, oldVolume);
+                DeskStorage.RequireDirectory(newRoot, newVolume);
+                Func<string> guard = () => DeskStorage.Problem(oldRoot, oldVolume) ?? DeskStorage.Problem(newRoot, newVolume);
 
                 // ---- 1. 预检：把「注定失败」的全部提前拦下 ----
                 List<string> todo = new List<string>();
@@ -315,7 +330,8 @@ namespace Clover
 
                     if (!Directory.Exists(src))
                     {
-                        r.Skipped++;
+                        if (baseDir == null) r.Skipped++;
+                        else { r.Failed.Add(name); r.Reasons.Add("原收纳文件夹已不可用，请重新检查后再迁移"); }
                         continue;
                     }
 
@@ -339,7 +355,7 @@ namespace Clover
                 }
 
                 if (r.Failed.Count > 0) return r;   // 预检就不过，一个都不搬
-                if (baseDir != null) journal = DeskMigrationJournal.Prepare(baseDir, oldRoot, newRoot, todo);
+                if (baseDir != null) journal = DeskMigrationJournal.Prepare(baseDir, oldRoot, newRoot, todo, oldVolume, newVolume);
 
                 // ---- 2. 真搬 ----
                 List<string> done = new List<string>();
@@ -351,7 +367,7 @@ namespace Clover
                     if (FileOperationLifetime.CancellationRequested) throw new OperationCanceledException("迁移已停止");
                     if (journal != null) journal.Before(name);
 
-                    VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, dst);
+                    VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, dst, guard);
                     if (!moved.Ok)
                     {
                         r.Failed.Add(name);
@@ -385,7 +401,7 @@ namespace Clover
                         try
                         {
                             if (!Directory.Exists(src) && Directory.Exists(dst)
-                                && VerifiedFileMove.Move(dst, src).Ok)
+                                && VerifiedFileMove.Move(dst, src, guard).Ok)
                                 rolledBack++;
                         }
                         catch { }

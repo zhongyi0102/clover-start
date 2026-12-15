@@ -26,6 +26,12 @@ namespace Clover
 
         public static bool Scan(string baseDir)
         {
+            return Scan(baseDir, new[] { Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms) });
+        }
+
+        internal static bool Scan(string baseDir, IEnumerable<string> dirs)
+        {
             try
             {
                 string cfg = Path.Combine(baseDir, "config");
@@ -86,13 +92,6 @@ namespace Clover
 
                 List<Dictionary<string, object>> apps = new List<Dictionary<string, object>>();
                 HashSet<string> seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                HashSet<string> seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                string[] dirs = new string[]
-                {
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Windows", "Start Menu", "Programs"),
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Microsoft", "Windows", "Start Menu", "Programs")
-                };
 
                 foreach (string dir in dirs)
                 {
@@ -114,7 +113,6 @@ namespace Clover
                             if (!IsLiveLnk(file)) continue;
                             if (DesktopContentRules.Classify(file) == DesktopContentKind.NonApplication) continue;
                             if (!seenPaths.Add(file)) continue;
-                            if (!seenNames.Add(name.ToLowerInvariant())) continue;
 
                             string folder = "";
                             try
@@ -137,6 +135,12 @@ namespace Clover
                             m["path"] = file;
                             m["category"] = cat;
                             m["folder"] = folder;
+                            if (AppPaths.InStartupFolder(file)) m["source"] = AppPaths.SourceStartupFolder;
+                            // A changed shortcut can keep the same name and path while acquiring
+                            // different arguments or a new target. Make the background rescan notice.
+                            var stamp = new FileInfo(file);
+                            m["linkModifiedUtc"] = stamp.LastWriteTimeUtc.Ticks;
+                            m["linkLength"] = stamp.Length;
                             apps.Add(m);
                         }
                         catch { }
@@ -155,11 +159,9 @@ namespace Clover
                     string path = Convert.ToString(m.ContainsKey("path") ? m["path"] : null);
                     if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(path)) continue;
 
-                    // 路径或名字已被这轮开始菜单扫描收录：不要重复（开始菜单的优先）
+                    // 同名可以是不同安装；目录加载时才按目标和启动选项合并。
                     if (seenPaths.Contains(path)) continue;
-                    if (seenNames.Contains(name.ToLowerInvariant())) continue;
 
-                    // 目标文件已不在了（用户删了那个便携软件）：自然淘汰，不保留死条目
                     // 目标文件已不在了（用户删了那个便携软件）：自然淘汰，不保留死条目
                     //
                     // 例外：商店应用的 shell:AppsFolder\... 不是文件路径，
@@ -172,7 +174,6 @@ namespace Clover
                     m["category"] = Catalog.GuessCategory(name);
                     apps.Add(m);
                     seenPaths.Add(path);
-                    seenNames.Add(name.ToLowerInvariant());
                 }
 
                 apps.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
@@ -182,11 +183,12 @@ namespace Clover
                     if (ia < 0) ia = order.Count;
                     if (ib < 0) ib = order.Count;
                     if (ia != ib) return ia.CompareTo(ib);
-                    return string.Compare(
+                    int byName = string.Compare(
                         Convert.ToString(a["name"]),
                         Convert.ToString(b["name"]),
                         System.Globalization.CultureInfo.GetCultureInfo("zh-CN"),
                         System.Globalization.CompareOptions.None);
+                    return byName != 0 ? byName : string.Compare(Convert.ToString(a["path"]), Convert.ToString(b["path"]), StringComparison.OrdinalIgnoreCase);
                 });
 
                 Dictionary<string, object> root = new Dictionary<string, object>();

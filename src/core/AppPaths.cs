@@ -34,9 +34,23 @@ namespace Clover
         /// </summary>
         public const string SourceAppsFolder = "AppsFolder";
         public const string SourcePortable = "Portable";
+        public const string SourceStartupFolder = "StartupFolder";
 
         /// <summary>商店应用路径的前缀。</summary>
         public const string ShellAppsPrefix = @"shell:AppsFolder\";
+
+        static readonly string[] StartupFolders = {
+            Normalize(Environment.GetFolderPath(Environment.SpecialFolder.Startup)).TrimEnd('\\'),
+            Normalize(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)).TrimEnd('\\')
+        };
+
+        internal static bool InStartupFolder(string path)
+        {
+            string candidate = Normalize(path).TrimEnd('\\');
+            foreach (string folder in StartupFolders)
+                if (folder.Length > 0 && (candidate == folder || candidate.StartsWith(folder + "\\", StringComparison.Ordinal))) return true;
+            return false;
+        }
 
         /// <summary>
         /// 是否是 Shell 命名空间路径（非文件系统路径）。

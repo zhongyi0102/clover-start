@@ -69,7 +69,10 @@ namespace Clover
                     Rect rect = region.Bounds; uint surface = region.Surface;
                     SolidColorBrush brush = new SolidColorBrush(Color.FromArgb((byte)Math.Ceiling(region.Alpha * 255),
                         (byte)(surface >> 16), (byte)(surface >> 8), (byte)surface));
-                    brush.Freeze(); dc.DrawRoundedRectangle(brush, null, rect, 3, 3);
+                    brush.Freeze();
+                    // 软胶囊而不是硬矩形：小半径方块像“荧光笔涂过”，圆头更像一层贴合文字的玻璃。
+                    double radius = Math.Min(rect.Height / 2, 7);
+                    dc.DrawRoundedRectangle(brush, null, rect, radius, radius);
                     ProtectedArea += rect.Width * rect.Height;
                 }
             group.Freeze(); drawing = group; InvalidateVisual();
@@ -154,7 +157,8 @@ namespace Clover
                     Rect visible = bounds; visible.Intersect(clip);
                     if (!visible.IsEmpty && visible.Width > 0 && visible.Height > 0)
                     {
-                        bounds.Inflate(2, 1); bounds.Intersect(clip);
+                        // 左右留出呼吸空间，圆头底衬才不会紧贴首尾字形。
+                        bounds.Inflate(5, 2); bounds.Intersect(clip);
                         uint fg = (uint)(foreground.Color.R << 16 | foreground.Color.G << 8 | foreground.Color.B);
                         // Search, menu and selection already have semantic opaque
                         // surfaces. Do not put an unrelated backing beneath them.

@@ -101,11 +101,12 @@ namespace Clover
             }
 
             bool fs;
+            Native.RECT fullscreenMonitor = new Native.RECT();
             // 全屏检测被关掉时，永远按“非全屏”处理，按钮常显
             if (!Enabled) fs = false;
             else
             {
-                try { fs = FullscreenWatch.IsFullscreen(); } catch { fs = false; }
+                try { fs = FullscreenWatch.TryGetFullscreenMonitor(out fullscreenMonitor); } catch { fs = false; }
             }
             try
             {
@@ -133,6 +134,7 @@ namespace Clover
             }
             catch { }
 
+            bool hasFullscreenOverlay = false;
             foreach (Entry e in entries)
             {
                 bool enabled = true;
@@ -150,29 +152,21 @@ namespace Clover
                 bool show = true;
                 if (fs)
                 {
-                    if (!HoverReveal)
+                    Native.RECT r = new Native.RECT();
+                    try { if (e.Area != null) r = e.Area(); } catch { }
+                    if (FullscreenWatch.CoversOverlay(fullscreenMonitor, r))
                     {
-                        // 悬停唤出关闭：全屏时直接隐藏，不跟鼠标
-                        show = false;
-                    }
-                    else
-                    {
-                        Native.RECT r = new Native.RECT();
-                        try { if (e.Area != null) r = e.Area(); } catch { }
-                        if (r.Right <= r.Left || r.Bottom <= r.Top) show = false;
-                        else
-                        {
-                            int margin = (int)Math.Round(HoverMargin * TaskbarGeometry.Current.Scale);
-                            show = cx >= r.Left - margin && cx <= r.Right + margin
-                                && cy >= r.Top - margin && cy <= r.Bottom + margin;
-                        }
+                        hasFullscreenOverlay = true;
+                        int margin = (int)Math.Round(HoverMargin * TaskbarGeometry.Current.Scale);
+                        show = HoverReveal && cx >= r.Left - margin && cx <= r.Right + margin
+                            && cy >= r.Top - margin && cy <= r.Bottom + margin;
                     }
                 }
                 Apply(e.Win, show);
             }
 
             // 全屏 + 悬停唤出时高频轮询鼠标（要跟手），其余情况低频即可
-            int wantMs = (fs && HoverReveal) ? 150 : 700;
+            int wantMs = (hasFullscreenOverlay && HoverReveal) ? 150 : 700;
             if (wantMs != currentMs && timer != null)
             {
                 currentMs = wantMs;

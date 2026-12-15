@@ -190,6 +190,7 @@ namespace Clover
 
                 Button cancel = MakeButton("取消", delegate { result = false; dlg.DialogResult = false; });
                 Button ok = MakeButton(okText, delegate { result = true; dlg.DialogResult = true; });
+                cancel.IsDefault = destructive;
                 buttons.Children.Add(cancel);
                 buttons.Children.Add(ok);
                 sp.Children.Add(buttons);

@@ -34,11 +34,13 @@ namespace Clover
             if (IsDeskTab(current) && deskView != null)
             {
                 deskView.ApplyFilter(searchBox.Text);
+                if (pinnedFilesView != null) pinnedFilesView.ApplyFilter(searchBox.Text);
+                UpdateDeskFooter();
                 return;
             }
-            if (current == FilesCategory && filesView != null)
+            if (current == SoftwareCategory)
             {
-                filesView.ApplyFilter(searchBox.Text);
+                if (softwareView != null && !softwareView.Busy) softwareView.SetQuery(searchBox.Text);
                 return;
             }
             unchecked { searchGeneration++; }
@@ -65,9 +67,47 @@ namespace Clover
         }
 
 
+        PinnedFilesStore searchPinnedStore;
+
+        List<SearchResult> SearchPinnedFiles(string query)
+        {
+            List<SearchResult> hits = new List<SearchResult>();
+            if (string.IsNullOrWhiteSpace(query)) return hits;
+            try
+            {
+                if (searchPinnedStore == null)
+                {
+                    searchPinnedStore = new PinnedFilesStore(baseDir);
+                    searchPinnedStore.Load();
+                }
+                else
+                {
+                    searchPinnedStore.Load();
+                }
+                List<PinnedFilesStore.Item> matched = searchPinnedStore.Query(PinnedFilesStore.AllCategory, query);
+                foreach (PinnedFilesStore.Item item in matched)
+                {
+                    if (item == null || string.IsNullOrEmpty(item.Path)) continue;
+                    bool exists = File.Exists(item.Path) || Directory.Exists(item.Path);
+                    if (!exists) continue;
+                    bool isDir = Directory.Exists(item.Path);
+                    hits.Add(new SearchResult
+                    {
+                        Name = string.IsNullOrEmpty(item.Name) ? Path.GetFileName(item.Path) : item.Name,
+                        Path = item.Path,
+                        IsFolder = isDir,
+                        Ext = isDir ? "" : Path.GetExtension(item.Path).ToLowerInvariant(),
+                        Source = "桌面收纳 · " + (string.IsNullOrEmpty(item.Category) ? "常驻" : item.Category)
+                    });
+                }
+            }
+            catch { }
+            return hits;
+        }
+
         void UpdateSearchFooter()
         {
-            if (current == FilesCategory || IsDeskTab(current)) return;
+            if (current == SoftwareCategory || IsDeskTab(current)) return;
             if (footerCount == null || searchResults == null || searchBox == null
                 || searchBox.Text.Trim().Length == 0) return;
             footerCount.ToolTip = null;
@@ -75,6 +115,8 @@ namespace Clover
             footerCount.Text = n > 0
                 ? "找到 " + n + " 条结果"
                 : (searchResults.Completed ? "没有结果" : "搜索中…");
+            if (footerHint != null)
+                footerHint.Text = n > 0 ? "Enter 打开 · Ctrl+Enter 打开位置 · Ctrl+Shift+Enter 管理员" : "换个关键词或拼音首字母试试 · Esc 清空";
         }
 
 

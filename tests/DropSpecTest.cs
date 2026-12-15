@@ -38,7 +38,6 @@ namespace Clover
                 TestTooMany();
                 TestTooLarge();
                 TestEmpty();
-                TestDirectoryMode();
                 TestBackgroundPreset();
                 TestReasonText();
                 TestCounting();
@@ -274,47 +273,6 @@ namespace Clover
             Console.WriteLine();
         }
 
-        // ---------- 7. 目录模式 ----------
-        static void TestDirectoryMode()
-        {
-            Console.WriteLine("--- 7. 只收文件夹 ---");
-
-            string dir = NewDir("dironly");
-            try
-            {
-                string folder = Path.Combine(dir, "src");
-                Directory.CreateDirectory(folder);
-                string file = Path.Combine(dir, "a.txt");
-                File.WriteAllText(file, "x");
-
-                DropSpec spec = DropSpec.ForFolderSource(10);
-                DropSpec.Validation v = spec.Validate(new string[] { folder, file });
-
-                Check(v.Accepted.Count == 1, "★只收文件夹", Convert.ToString(v.Accepted.Count));
-                Check(v.Accepted[0] == Path.GetFullPath(folder), "接受的是那个目录");
-                Check(v.RejectedItems.Count == 1, "★文件被拒");
-                Check(v.RejectedItems[0].Reason == DropSpec.RejectReason.NotDirectory,
-                    "★原因是不是文件夹");
-
-                // 名额用尽
-                DropSpec full = DropSpec.ForFolderSource(1);
-                DropSpec.Validation v2 = full.Validate(new string[] { folder, dir });
-                Check(v2.Accepted.Count == 1, "★只收 1 个");
-                Check(v2.RejectedItems.Count == 1
-                    && v2.RejectedItems[0].Reason == DropSpec.RejectReason.TooMany,
-                    "★第二个报超数量");
-
-                // 名额 <= 0 视为不限
-                DropSpec none = DropSpec.ForFolderSource(0);
-                Check(none.Validate(new string[] { folder }).Accepted.Count == 1, "0 名额 = 不收");
-                DropSpec neg = DropSpec.ForFolderSource(-1);
-                Check(neg.MaxFiles == 0, "★负数名额 → 0（不限）", Convert.ToString(neg.MaxFiles));
-
-                Console.WriteLine();
-            }
-            finally { Clean(dir); }
-        }
-
         // ---------- 8. 背景预设 ----------
         static void TestBackgroundPreset()
         {
@@ -324,7 +282,6 @@ namespace Clover
             Check(s.MaxFiles == 1, "★最多 1 张", Convert.ToString(s.MaxFiles));
             Check(s.MaxLongEdge == 3840, "★长边 3840", Convert.ToString(s.MaxLongEdge));
             Check(s.Accept.Count == 8, "★8 种扩展名", Convert.ToString(s.Accept.Count));
-            Check(!s.AllowDirectoriesOnly, "不限制为目录");
             Check(s.RejectExts.Count == 0, "背景预设没有额外拒收项");
 
             // 与 BackgroundStore 读同一份的断言在 BackgroundStoreTest 里
@@ -403,8 +360,6 @@ namespace Clover
                 "超数量");
             Check(DropSpec.ReasonText(DropSpec.RejectReason.TooLarge) == "超出大小上限",
                 "超大小");
-            Check(DropSpec.ReasonText(DropSpec.RejectReason.NotDirectory) == "不是文件夹",
-                "非目录");
 
             // 每个枚举值都要有非空文案（漏一个就会给用户看空白）
             foreach (DropSpec.RejectReason r in Enum.GetValues(typeof(DropSpec.RejectReason)))

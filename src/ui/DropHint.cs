@@ -83,7 +83,8 @@ namespace Clover
             root.CornerRadius = new CornerRadius(Ui.R.Md);
             root.Padding = new Thickness(Ui.S.Xl);
             root.Margin = new Thickness(Ui.S.Lg);
-            root.HorizontalAlignment = HorizontalAlignment.Stretch;
+            root.MaxWidth = 380;
+            root.HorizontalAlignment = HorizontalAlignment.Center;
             root.VerticalAlignment = VerticalAlignment.Center;
             root.Background = new SolidColorBrush(Colors.Transparent);
 

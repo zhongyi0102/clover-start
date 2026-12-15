@@ -41,7 +41,7 @@ $webRef = ('/r:' + (Join-Path $refDir 'System.Web.Extensions.dll'))
 
 # 集成测试要链接 src 下完整代码，需要 WPF + UIAutomation
 $wpfRefs = $baseRefs + @(
-    # System.Windows.Forms：FilesTabView 用 FolderBrowserDialog 选目录
+    # System.Windows.Forms：设置与外观使用原生文件选择器
     # （.NET Framework 自带，不是第三方库）
     ('/r:' + (Join-Path $refDir 'System.Windows.Forms.dll')),
     ('/r:' + (Join-Path $refDir 'System.Xaml.dll')),
@@ -67,7 +67,7 @@ $script:executed = 0
 $script:startedAt = Get-Date
 $script:results = @()
 $script:desktopSuites = @(
-    'ResponsiveLayoutTest', 'ProjectContractTest', 'CommonPinTest', 'FilesLibraryUiTest', 'DesktopWorkspaceTest', 'FileOperationReliabilityTest', 'WorkspaceSafetyTest', 'CrashGuardTest', 'OpenFolderTest', 'GlassBackdropTest', 'AppearanceTest', 'AutoAppearanceTest',
+    'ResponsiveLayoutTest', 'ProjectContractTest', 'CommonPinTest', 'SoftwareManagementUiTest', 'DesktopWorkspaceTest', 'FileOperationReliabilityTest', 'WorkspaceSafetyTest', 'CrashGuardTest', 'OpenFolderTest', 'GlassBackdropTest', 'AppearanceTest', 'AutoAppearanceTest',
     'IconTest', 'FullscreenTest', 'TaskbarCreatedTest', 'TaskbarStabilityTest',
     'TaskbarAccessibilityTest', 'ActiveRowTest',
     'MenuStructureTest', 'OrganizeShellTest', 'DeskRootDialogTest', 'DropHintTest', 'StartupManagerUiTest', 'WindowInteractionTest',
@@ -77,7 +77,7 @@ $script:desktopSuites = @(
 function Invoke-Suite($name, $refs, $sources, $module = $null) {
     if ($Suite -and $Suite -notcontains $name) { return }
     if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -eq 'Catalog.cs' }).Count -gt 0) {
-        $sources = @($sources) + @((Join-Path $coreDir 'LaunchEntries.cs'), (Join-Path $coreDir 'PanelAppIdentity.cs')) | Select-Object -Unique
+        $sources = @($sources) + @((Join-Path $coreDir 'LaunchEntries.cs'), (Join-Path $coreDir 'PanelAppIdentity.cs'), (Join-Path $coreDir 'AppEntryGroups.cs')) | Select-Object -Unique
     }
     if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('Autostart.cs', 'WindowsStartupPlatform.cs', 'StartupManager.cs') }).Count -gt 0) {
         $sources = @($sources) + @((Join-Path $coreDir 'StartupStateHub.cs'), (Join-Path $coreDir 'StartupManager.cs'), (Join-Path $coreDir 'WindowsStartupPlatform.cs'), (Join-Path $coreDir 'Autostart.cs'), (Join-Path $coreDir 'ManagedStartup.cs'), (Join-Path $coreDir 'StartupDuplicates.cs'), (Join-Path $coreDir 'JsonIO.cs')) | Select-Object -Unique
@@ -86,12 +86,15 @@ function Invoke-Suite($name, $refs, $sources, $module = $null) {
     if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('DeskRootChange.cs', 'VirtualDesks.cs', 'DesktopCleaner.cs') }).Count -gt 0) {
         $sources = @($sources) + @((Join-Path $coreDir 'DeskMigrationJournal.cs'), (Join-Path $coreDir 'VirtualDesks.cs'), (Join-Path $coreDir 'VerifiedFileMove.cs')) | Select-Object -Unique
     }
+    if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('VirtualDesks.cs', 'DeskCollector.cs', 'DeskImporter.cs', 'VerifiedFileMove.cs', 'DesktopCleaner.cs', 'DesktopOrganizePlanner.cs') }).Count -gt 0) {
+        $sources = @($sources) + @((Join-Path $coreDir 'DeskStorage.cs'), (Join-Path $coreDir 'FileOps.cs'), (Join-Path $coreDir 'Elevation.cs')) | Select-Object -Unique
+    }
     if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -in @('VerifiedFileMove.cs', 'FileOps.cs', 'RecycleRestore.cs') }).Count -gt 0) {
         $sources = @($sources) + @((Join-Path $coreDir 'FileOperationLifetime.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs')) | Select-Object -Unique
         $refs = @($refs) + $webRef | Select-Object -Unique
     }
     if (-not $module -and @($sources | Where-Object { [System.IO.Path]::GetFileName($_) -eq 'FileOps.cs' }).Count -gt 0) {
-        $sources = @($sources) + @((Join-Path $coreDir 'RecycleReceipt.cs'), (Join-Path $coreDir 'RecycleRestore.cs'), (Join-Path $coreDir 'ShellFileOperation.cs')) | Select-Object -Unique
+        $sources = @($sources) + @((Join-Path $coreDir 'FileOps.Transfer.cs'), (Join-Path $coreDir 'FileOps.Safety.cs'), (Join-Path $coreDir 'RecycleReceipt.cs'), (Join-Path $coreDir 'RecycleRestore.cs'), (Join-Path $coreDir 'ShellFileOperation.cs')) | Select-Object -Unique
     }
     if (-not $module) { $sources = @($sources) + @((Join-Path $coreDir 'AppBrand.cs')) | Select-Object -Unique }
     if (-not $module -and @($sources | Where-Object {
@@ -271,12 +274,11 @@ Invoke-Suite 'StartupDuplicatesTest' ($baseRefs + $webRef) `
 
 
 # 「文件」标签：自定义文件夹清单（路径校验 / 去重 / 上限 / 重命名 / 容错）
-Invoke-Suite 'FileFoldersTest' $baseRefs `
-    (@((Join-Path $coreDir 'FileFolders.cs'), (Join-Path $coreDir 'DropSpec.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $testDir 'FileFoldersTest.cs')))
-
 # 自定义标签清单：新建 / 重命名 / 删除 / 上限 / 内置名 / 持久化 / 容错
 Invoke-Suite 'NavTabsTest' $baseRefs `
     (@((Join-Path $coreDir 'NavTabs.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'NavTabsTest.cs')))
+Invoke-Suite 'PinnedFilesStoreTest' ($baseRefs + $webRef) `
+    (@((Join-Path $coreDir 'PinnedFilesStore.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'PinyinData.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'PinnedFilesStoreTest.cs')))
 Invoke-Suite 'SafeCallTest' $baseRefs `
     (@((Join-Path $coreDir 'SafeCall.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'SafeCallTest.cs')))
 Invoke-Suite 'VisibleLoadTimerTest' $baseRefs `
@@ -290,8 +292,6 @@ Invoke-Suite 'CatalogPreloaderTest' ($baseRefs + $webRef) `
 Invoke-Suite 'WatcherTest' $baseRefs `
     @((Join-Path $testDir 'WatcherTest.cs'))
 # 「文件」标签：目录列举（过滤 / 排序 / 上限 / 只读）
-Invoke-Suite 'FilesTabTest' $baseRefs `
-    (@((Join-Path $coreDir 'FileScanner.cs'), (Join-Path $coreDir 'FileFolders.cs'), (Join-Path $coreDir 'DropSpec.cs'), (Join-Path $coreDir 'FileExtGroups.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'PinyinData.cs'), (Join-Path $testDir 'FilesTabTest.cs')))
 # 虚拟桌面存储：名称安全 / 坐标 / 桌面增删改名 / 持久化 / 容错
 Invoke-Suite 'VirtualDesksTest' $baseRefs `
     (@((Join-Path $coreDir 'VirtualDesks.cs'), (Join-Path $coreDir 'VerifiedFileMove.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'VirtualDesksTest.cs')))
@@ -363,6 +363,10 @@ Invoke-Suite 'AppClassificationTest' ($baseRefs + $webRef) `
     ($catalogDeps + @((Join-Path $coreDir 'AppClassification.cs'), (Join-Path $coreDir 'SystemSearch.cs'), (Join-Path $coreDir 'SearchRanking.cs'), (Join-Path $testDir 'AppClassificationTest.cs')))
 Invoke-Suite 'FileOpsTest' $baseRefs `
     (@((Join-Path $coreDir 'FileOps.cs'), (Join-Path $coreDir 'Elevation.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $testDir 'FileOpsTest.cs')))
+Invoke-Suite 'SoftwareInventoryTest' ($baseRefs + $webRef) `
+    (@((Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })) + (Join-Path $testDir 'SoftwareInventoryTest.cs'))
+Invoke-Suite 'DesktopContinuityTest' ($baseRefs + $webRef) `
+    (@((Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })) + (Join-Path $testDir 'DesktopContinuityTest.cs'))
 # 虚拟化面板的几何/滚动计算（用到 ItemsControl，需要 WPF 引用）
 
 # ---------------- 集成测试 ----------------
@@ -411,8 +415,8 @@ Invoke-Suite 'DesktopWorkspaceTest' $wpfRefs `
     @((Join-Path $testDir 'DesktopWorkspaceTest.cs')) $uiModule
 Invoke-Suite 'SuggestedHideUiTest' $wpfRefs `
     @((Join-Path $testDir 'SuggestedHideUiTest.cs')) $uiModule
-Invoke-Suite 'FilesLibraryUiTest' $wpfRefs `
-    @((Join-Path $testDir 'FilesLibraryUiTest.cs')) $uiModule
+Invoke-Suite 'SoftwareManagementUiTest' $wpfRefs `
+    @((Join-Path $testDir 'SoftwareManagementUiTest.cs')) $uiModule
 Invoke-Suite 'FileOperationReliabilityTest' $wpfRefs `
     @((Join-Path $testDir 'FileOperationReliabilityTest.cs')) $uiModule
 Invoke-Suite 'WorkspaceSafetyTest' $wpfRefs `
@@ -506,8 +510,6 @@ Invoke-Suite 'DropHintTest' $wpfRefs `
     @((Join-Path $testDir 'DropHintTest.cs')) $uiModule
 
 # 文件夹来源拖入（接入点 3）：文案常量 / 混合拖入 / 名额不足 / 已满 / 字段行为
-Invoke-Suite 'FolderSourceDropTest' $baseRefs `
-    (@((Join-Path $coreDir 'DropSpec.cs'), (Join-Path $testDir 'FolderSourceDropTest.cs')))
 # 拖放光标判定：内部拖动不变 / 不接收页 None / 页判定与 OnPanelDrop 分支一致 / 8 种矩阵
 Invoke-Suite 'DropCursorTest' $baseRefs `
     (@((Join-Path $coreDir 'DropCursor.cs'), (Join-Path $coreDir 'DesktopDragGesture.cs'), (Join-Path $testDir 'DropCursorTest.cs')))

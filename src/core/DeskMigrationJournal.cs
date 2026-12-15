@@ -11,6 +11,7 @@ namespace Clover
     {
         internal sealed class Entry { public string Name, Fingerprint, State; }
         public string OldRoot, NewRoot, Phase;
+        public string OldVolume, NewVolume;
         public List<Entry> Entries = new List<Entry>();
         string path;
         internal static Action<string> TestStage = delegate { };
@@ -26,6 +27,7 @@ namespace Clover
             {
                 DeskMigrationJournal journal = Load(baseDir);
                 if (journal == null || journal.Phase != "ready-to-commit" || !Same(newRoot, journal.NewRoot)) return false;
+                journal.CheckRoots();
                 foreach (Entry entry in journal.Entries)
                     if (Directory.Exists(Path.Combine(journal.OldRoot, entry.Name)) || File.Exists(Path.Combine(journal.OldRoot, entry.Name))
                         || !Matches(Path.Combine(journal.NewRoot, entry.Name), entry)) return false;
@@ -33,13 +35,16 @@ namespace Clover
             }
             catch { return false; }
         }
-        public static DeskMigrationJournal Prepare(string baseDir, string oldRoot, string newRoot, List<string> names)
+        public static DeskMigrationJournal Prepare(string baseDir, string oldRoot, string newRoot, List<string> names,
+            string oldVolume = null, string newVolume = null)
         {
             string path = PathOf(baseDir);
             DeskMigrationJournal existing = Load(baseDir);
             if (existing != null && existing.Phase != "completed" && existing.Phase != "rolled-back") throw new IOException("上次目录迁移尚未核对完成，请先核对 config\\desk-migration.json 中的新旧位置");
-            DeskMigrationJournal journal = new DeskMigrationJournal { path = path, OldRoot = Path.GetFullPath(oldRoot), NewRoot = Path.GetFullPath(newRoot), Phase = "moving" };
+            DeskMigrationJournal journal = new DeskMigrationJournal { path = path, OldRoot = Path.GetFullPath(oldRoot), NewRoot = Path.GetFullPath(newRoot), Phase = "moving",
+                OldVolume = oldVolume ?? DeskStorage.Volume(oldRoot), NewVolume = newVolume ?? DeskStorage.Volume(newRoot) };
             journal.Validate();
+            journal.CheckRoots();
             HashSet<string> unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string name in names)
             {
@@ -50,11 +55,13 @@ namespace Clover
         }
         public void Before(string name)
         {
+            CheckRoots();
             Entries.Find(e => e.Name == name).State = "started";
             Save(); TestStage("before-move");
         }
         public void After(string name)
         {
+            CheckRoots();
             Entry entry = Entries.Find(e => e.Name == name);
             if (Directory.Exists(Path.Combine(OldRoot, name)) || !Matches(Path.Combine(NewRoot, name), entry)) throw new IOException("迁移后内容或源位置不符合记录，保留两处供核对");
             entry.State = "moved"; Save(); TestStage("after-move");
@@ -77,6 +84,7 @@ namespace Clover
             try
             {
                 operation = FileOperationLifetime.Enter("核对中断迁移 " + journal.OldRoot + " ↔ " + journal.NewRoot);
+                journal.CheckRoots();
                 string configPath = Path.Combine(baseDir, "config", "virtual-desks.json");
                 string config = File.Exists(configPath) ? File.ReadAllText(configPath) : null;
                 Dictionary<string, object> data = string.IsNullOrEmpty(config) ? null : new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(config);
@@ -103,7 +111,7 @@ namespace Clover
                     {
                         // Intent is durable before rollback too; interrupted rollback can be replayed by observing both sides.
                         entry.State = "rolling-back"; journal.Save();
-                        VerifiedFileMove.Result result = VerifiedFileMove.MoveDirectoryMatching(target, source, entry.Fingerprint);
+                        VerifiedFileMove.Result result = VerifiedFileMove.MoveDirectoryMatching(target, source, entry.Fingerprint, journal.RootIssue);
                         if (result.Ok) { entry.State = "restored"; journal.Save(); continue; }
                     }
                     conflicts.Add(entry.Name + "：" + source + " ↔ " + target);
@@ -118,6 +126,12 @@ namespace Clover
         static bool Matches(string path, Entry entry)
         { try { return Directory.Exists(path) && VerifiedFileMove.FingerprintDirectory(path) == entry.Fingerprint; } catch { return false; } }
         static bool Same(string a, string b) { return string.Equals(Path.GetFullPath(a).TrimEnd('\\'), Path.GetFullPath(b).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+        string RootIssue() { return DeskStorage.Problem(OldRoot, OldVolume) ?? DeskStorage.Problem(NewRoot, NewVolume); }
+        void CheckRoots()
+        {
+            string issue = RootIssue();
+            if (issue != null) throw new IOException(issue + "：" + OldRoot + " ↔ " + NewRoot);
+        }
         void Validate()
         {
             if (Phase != "moving" && Phase != "ready-to-commit" && Phase != "rolling-back" && Phase != "completed" && Phase != "rolled-back") throw new IOException("未知迁移阶段");

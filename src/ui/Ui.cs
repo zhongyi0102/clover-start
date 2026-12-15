@@ -37,6 +37,8 @@ namespace Clover
         //     本程序所有刷子使用都在界面线程（面板与三个悬浮窗都由 WPF 调度器创建，
         //     AppWatcher 的后台线程只调 Ui.Log，不碰刷子），所以这条天然成立。
         public static readonly SolidColorBrush Bg = new SolidColorBrush();
+        public static readonly SolidColorBrush SolidBg = new SolidColorBrush();
+        public static readonly SolidColorBrush SoftwareDetailSurface = new SolidColorBrush();
         public static readonly SolidColorBrush Line = new SolidColorBrush();
         /// <summary>
         /// 面板外框色（比 Line 更淡）。
@@ -68,9 +70,16 @@ namespace Clover
         /// <summary>应用磁贴专用按下色（比 TileHover 对比更强，仍保持半透明）。</summary>
         public static readonly SolidColorBrush TilePressed = new SolidColorBrush();
         public static readonly SolidColorBrush SearchBg = new SolidColorBrush();
+        /// <summary>浮在壁纸上的轻量半透明玻璃条底色（绝不用不透明白底，避免割裂壁纸）。</summary>
+        public static readonly SolidColorBrush GlassStrip = new SolidColorBrush();
         public static readonly SolidColorBrush Accent = new SolidColorBrush();
         public static readonly SolidColorBrush AccentSoft = new SolidColorBrush();
         public static readonly SolidColorBrush AccentText = new SolidColorBrush();
+        /// <summary>
+        /// 设置类窗口里的卡片底色：比窗口底色略亮一档（浅色近白、深色白 6%）。
+        /// 只用于成组的设置行，不用于主面板（主面板直接铺在壁纸上）。
+        /// </summary>
+        public static readonly SolidColorBrush Card = new SolidColorBrush();
 
         public static readonly FontFamily YaHei = new FontFamily("Microsoft YaHei UI, Microsoft YaHei, Segoe UI");
         public static readonly FontFamily Mdl = new FontFamily("Segoe MDL2 Assets");
@@ -194,6 +203,9 @@ namespace Clover
             // 全部用 ARGB —— Bg / Hover / Pressed / SearchBg 在深色下
             // 也需要半透明（玻璃感），浅色下它们的 alpha 是 FF，行为不变。
             Bg.Color = FromArgb32(p.Bg);
+            SolidBg.Color = Color.FromRgb(Bg.Color.R, Bg.Color.G, Bg.Color.B);
+            SoftwareDetailSurface.Color = Color.FromArgb(184, Bg.Color.R, Bg.Color.G, Bg.Color.B);
+            GlassStrip.Color = p == Dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(72, Bg.Color.R, Bg.Color.G, Bg.Color.B);
             Line.Color = FromArgb32(p.Line);
             Edge.Color = FromArgb32(p.Edge);
             Fg.Color = FromArgb32(p.Fg);
@@ -206,6 +218,7 @@ namespace Clover
             Accent.Color = FromArgb32(p.Accent);
             AccentSoft.Color = FromArgb32(p.AccentSoft);
             AccentText.Color = FromArgb32(p.AccentText);
+            Card.Color = p == Dark ? FromArgb32(0x10FFFFFF) : FromArgb32(0xFFFFFFFF);
         }
 
         /// <summary>
@@ -245,7 +258,9 @@ namespace Clover
         {
             AppliedTheme = s.Dark ? ThemeMode.Dark : ThemeMode.Light;
             Fill(s.Dark ? Dark : Light);
-            Bg.Color = FromRgb24(s.Surface);
+            Bg.Color = SolidBg.Color = FromRgb24(s.Surface);
+            SoftwareDetailSurface.Color = Color.FromArgb(184, Bg.Color.R, Bg.Color.G, Bg.Color.B);
+            GlassStrip.Color = s.Dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(72, Bg.Color.R, Bg.Color.G, Bg.Color.B);
             Fg.Color = FromRgb24(s.Foreground);
             Sub.Color = FromRgb24(s.Secondary);
             SearchBg.Color = FromRgb24(s.Surface);
@@ -258,6 +273,7 @@ namespace Clover
             Accent.Color = FromRgb24(s.Accent);
             AccentSoft.Color = FromRgb24(s.AccentSoft);
             AccentText.Color = FromRgb24(s.AccentText);
+            Card.Color = FromRgb24(WallpaperAppearance.Mix(s.Surface, 0xFFFFFFu, s.Dark ? 0.05 : 0.6));
         }
 
         /// <summary>
@@ -429,6 +445,71 @@ namespace Clover
             t.FontWeight = weight;
             t.VerticalAlignment = VerticalAlignment.Center;
             return t;
+        }
+
+        // ──────────── 细滚动条 ────────────
+        //
+        // 主面板不是 FluentWindow，拿不到 WPF UI 的滚动条样式，会落回系统经典样式：
+        // 17px 宽、白色轨道、上下箭头 —— 压在壁纸玻璃上非常突兀。
+        // 这里给一套“轨道透明、细胶囊滑块、悬停加粗”的样式，颜色跟随 Ui.Sub。
+        static Style thinScrollBar;
+
+        /// <summary>轨道透明的细竖向滚动条（只在界面线程调用；仅用于禁用横向滚动的容器）。</summary>
+        public static Style ThinScrollBarStyle()
+        {
+            if (thinScrollBar != null) return thinScrollBar;
+            const string xaml = @"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type ScrollBar}'>
+  <Setter Property='Background' Value='Transparent'/>
+  <Setter Property='Width' Value='10'/>
+  <Setter Property='MinWidth' Value='10'/>
+  <Setter Property='Template'>
+    <Setter.Value>
+      <ControlTemplate TargetType='{x:Type ScrollBar}'>
+        <Border Background='Transparent'>
+          <Track x:Name='PART_Track' Orientation='Vertical' IsDirectionReversed='True'>
+            <Track.DecreaseRepeatButton>
+              <RepeatButton Command='{x:Static ScrollBar.PageUpCommand}' Focusable='False'>
+                <RepeatButton.Template><ControlTemplate TargetType='{x:Type RepeatButton}'><Border Background='Transparent'/></ControlTemplate></RepeatButton.Template>
+              </RepeatButton>
+            </Track.DecreaseRepeatButton>
+            <Track.Thumb>
+              <Thumb MinHeight='32'>
+                <Thumb.Template>
+                  <ControlTemplate TargetType='{x:Type Thumb}'>
+                    <Border x:Name='Grip' Margin='4,2' CornerRadius='2' Opacity='0.45'
+                            Background='{Binding Foreground, RelativeSource={RelativeSource AncestorType={x:Type ScrollBar}}}'/>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Grip' Property='Opacity' Value='0.8'/></Trigger>
+                      <Trigger Property='IsDragging' Value='True'><Setter TargetName='Grip' Property='Opacity' Value='0.95'/></Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </Thumb.Template>
+              </Thumb>
+            </Track.Thumb>
+            <Track.IncreaseRepeatButton>
+              <RepeatButton Command='{x:Static ScrollBar.PageDownCommand}' Focusable='False'>
+                <RepeatButton.Template><ControlTemplate TargetType='{x:Type RepeatButton}'><Border Background='Transparent'/></ControlTemplate></RepeatButton.Template>
+              </RepeatButton>
+            </Track.IncreaseRepeatButton>
+          </Track>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'>
+            <Setter TargetName='PART_Track' Property='Margin' Value='-1,0'/>
+          </Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>";
+            Style style = (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            // 必须用 Binding 引用：Setter 的 Freezable 值在样式封存时会被冻结，
+            // 直接放 Sub 会让全局刷子只读，切主题改 Color 即抛异常。
+            style.Setters.Add(new Setter(Control.ForegroundProperty, new System.Windows.Data.Binding { Source = Sub }));
+            thinScrollBar = style;
+            return style;
         }
 
         public static DropShadowEffect Shadow(double blur, double opacity, double depth)

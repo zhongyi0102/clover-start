@@ -91,9 +91,10 @@ namespace Clover
 
             Check(NavTabs.IsReserved("常用"), "常用 是内置");
             Check(NavTabs.IsReserved("全部"), "全部 是内置");
-            Check(NavTabs.IsReserved("文件"), "文件 是内置");
+            Check(NavTabs.IsReserved("文件"), "旧文件库内部键仍保留");
+            Check(NavTabs.IsReserved(NavTabs.SoftwareKey), "软件管理有独立内部键");
             Check(NavTabs.IsReserved("虚拟桌面"), "★虚拟桌面 是内置");
-            Check(!NavTabs.IsReserved("文件库"), "文件库 不是内部存储键");
+            Check(!NavTabs.IsReserved("软件管理"), "软件管理显示名不会遮住旧同名桌面");
             Check(!NavTabs.IsReserved("桌面收纳"), "桌面收纳 不是内部存储键");
             Check(!NavTabs.IsReserved("游戏"), "游戏 不是内置");
             Check(!NavTabs.IsReserved(""), "空串不是内置");
@@ -138,8 +139,8 @@ namespace Clover
                 Check(e6 != null, "★文件 被拒绝", e6 ?? "");
                 string e6b = t.Add("虚拟桌面");
                 Check(e6b != null, "★虚拟桌面 被拒绝", e6b ?? "");
-                string e6c = t.Add("文件库");
-                Check(e6c != null, "★文件库显示名被拒绝", e6c ?? "");
+                string e6c = t.Add("软件管理");
+                Check(e6c != null, "★新建桌面不能用软件管理显示名", e6c ?? "");
                 string e6d = t.Add("桌面收纳");
                 Check(e6d != null, "★桌面收纳显示名被拒绝", e6d ?? "");
 
@@ -193,8 +194,8 @@ namespace Clover
                 // 改成内置名
                 string e3 = t.Rename("娱乐", "常用");
                 Check(e3 != null, "★改成内置名被拒绝", e3 ?? "");
-                string e3b = t.Rename("娱乐", "文件库");
-                Check(e3b != null, "★改成文件库显示名被拒绝", e3b ?? "");
+                string e3b = t.Rename("娱乐", "软件管理");
+                Check(e3b != null, "★改成软件管理显示名被拒绝", e3b ?? "");
                 string e3c = t.Rename("娱乐", "桌面收纳");
                 Check(e3c != null, "★改成桌面收纳显示名被拒绝", e3c ?? "");
 
@@ -325,6 +326,10 @@ namespace Clover
                 t.Load();
                 Check(t.Items.Count == 1, "★内置名被过滤掉", Convert.ToString(t.Items.Count));
                 Check(t.Items[0].Name == "自定义", "保留自定义");
+
+                File.WriteAllText(file, "{\"tabs\":[{\"name\":\"软件管理\"},{\"name\":\"__software__\"}]}", new UTF8Encoding(false));
+                t.Load();
+                Check(t.Items.Count == 1 && t.FindIndex("软件管理") == 0, "旧的同名桌面仍保留，可改名");
 
                 // 文件里含重复名 → 去重
                 File.WriteAllText(file, "{\"tabs\":[{\"name\":\"A\"},{\"name\":\"a\"}]}",

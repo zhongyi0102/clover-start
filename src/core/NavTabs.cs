@@ -6,7 +6,7 @@ using System.Web.Script.Serialization;
 namespace Clover
 {
     /// <summary>
-    /// 用户自定义桌面的持久化清单（主标签栏内置「常用 / 全部 / 文件 / 虚拟桌面」，
+    /// 用户自定义桌面的持久化清单（主标签栏内置「常用 / 全部 / 软件管理 / 桌面收纳」，
     /// 用户通过末尾「+」新建的额外桌面记录在这里）。
     ///
     /// ── 职责边界 ──
@@ -40,12 +40,14 @@ namespace Clover
         /// <summary>标签名最大长度。</summary>
         public const int MaxNameLength = 12;
 
-        /// <summary>内置标签名，不允许用户新建同名、也不允许重命名成它们。</summary>
+        public const string SoftwareKey = "__software__";
+
+        /// <summary>内置标签名和旧的内部存储键。</summary>
         public static readonly string[] Reserved =
-            new string[] { "常用", "全部", "文件", "桌面文件", "虚拟桌面" };
+            new string[] { "常用", "全部", SoftwareKey, "文件", "桌面文件", "虚拟桌面" };
 
         /// <summary>内置标签的新显示名；只阻止新建/重命名，不隐藏已有同名数据。</summary>
-        static readonly string[] ReservedDisplay = new string[] { "文件库", "桌面收纳" };
+        static readonly string[] ReservedDisplay = new string[] { "软件管理", "桌面收纳" };
 
         /// <summary>一个自定义标签。</summary>
         public class Tab

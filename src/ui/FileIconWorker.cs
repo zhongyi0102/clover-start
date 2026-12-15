@@ -5,58 +5,6 @@ using System.Windows.Media;
 
 namespace Clover
 {
-    /// <summary>文件类型图标的有界缓存与单个 STA 队列；同类型只提取一次。</summary>
-    static class FileListIcons
-    {
-        internal const int Capacity = 96;
-        static readonly object gate = new object();
-        static readonly BoundedLruCache<string, ImageSource> cache =
-            new BoundedLruCache<string, ImageSource>(Capacity, StringComparer.OrdinalIgnoreCase);
-        static readonly FileIconWorker worker = new FileIconWorker(delegate(string key)
-        {
-            return IconCache.GetFileType(key.StartsWith("type:") ? key.Substring(5) : "", key == "folder");
-        }, 2000);
-
-        internal static string Key(string extension, bool folder)
-        {
-            if (folder) return "folder";
-            string ext = (extension ?? "").Trim().ToLowerInvariant();
-            if (ext.Length > 0 && ext[0] != '.') ext = "." + ext;
-            return "type:" + ext;
-        }
-
-        internal static bool HasOwnIcon(string extension)
-        {
-            string key = Key(extension, false);
-            return key == "type:.exe" || key == "type:.ico" || key == "type:.msi"
-                || key == "type:.url" || key == "type:.appref-ms";
-        }
-
-        internal static bool TryGet(string key, out ImageSource source)
-        { lock (gate) return cache.TryGetValue(key, out source); }
-
-        // 未命中时仅排队，不在 UI 线程查询 Shell；命中可同步回调。
-        internal static void GetAsync(string key, Action<ImageSource> completed)
-        {
-            ImageSource source;
-            lock (gate)
-            {
-                if (!cache.TryGetValue(key, out source))
-                {
-                    worker.Enqueue(key, delegate(ImageSource result)
-                    {
-                        lock (gate) cache.Set(key, result);
-                        if (completed != null) completed(result);
-                    });
-                    return;
-                }
-            }
-            if (completed != null) completed(source);
-        }
-
-        internal static int CountForTest { get { lock (gate) return cache.Count; } }
-    }
-
     // One STA thread, one watchdog. A hung Shell extension disables this worker
     // for the process lifetime; queued callers receive their fallback exactly once.
     internal sealed class FileIconWorker
@@ -97,7 +45,7 @@ namespace Clover
                         running = true;
                         Thread thread = new Thread(Run);
                         thread.IsBackground = true;
-                        thread.Name = "CloverStart.FileTypeIcons";
+                        thread.Name = "CloverStart.FileIcons";
                         thread.SetApartmentState(ApartmentState.STA);
                         thread.Start();
                     }

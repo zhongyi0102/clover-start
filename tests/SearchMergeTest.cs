@@ -111,9 +111,11 @@ namespace Clover
             List<SearchResult> extra = new List<SearchResult> {
                 Make("Chrome", @"D:\Chrome\chrome.exe", "注册表")
             };
-            ranked = SearchRanking.Merge(main, extra, "chrome", 60);
+            var chrome = new AppItem { Name = "Chrome", Path = main[0].Path };
+            AppDedup.RecordMerge(chrome, extra[0].Path, "Chrome", AppPaths.SourceRegistry, AppDedup.SameExecutable);
+            ranked = MergeCatalog(main, extra, new List<AppItem> { chrome }, "chrome", 60);
             Check(ranked.Count == 1 && ranked[0].Source == "已安装",
-                "★统一排名仍保留目录主结果做同名去重");
+                "★已核实的扫描来源不会在补充搜索中重新出现");
             Console.WriteLine();
         }
 
@@ -135,10 +137,10 @@ namespace Clover
             Console.WriteLine();
         }
 
-        // ---------- 2. 同名不同路径去重（核心改进）----------
+        // ---------- 2. 同名但路径不同，只有已核对的别名才合并 ----------
         static void TestDedupSameNameDiffPath()
         {
-            Console.WriteLine("--- 2. 同名不同路径去重（本次核心改进）---");
+            Console.WriteLine("--- 2. 按目录身份匹配扫描来源 ---");
 
             // 微信：.lnk vs .exe
             List<SearchResult> main = new List<SearchResult> {
@@ -147,27 +149,27 @@ namespace Clover
             List<SearchResult> extra = new List<SearchResult> {
                 Make("微信", @"D:\Tencent\Weixin\Weixin.exe", "注册表"),
             };
-            List<SearchResult> merged = Merge(main, extra, 60);
-            Check(merged.Count == 1, "★微信：.lnk 与 .exe 只保留一条", Convert.ToString(merged.Count));
+            var app = new AppItem { Name = "微信", Path = main[0].Path };
+            AppDedup.RecordMerge(app, extra[0].Path, "另一来源的微信", AppPaths.SourceRegistry, AppDedup.SameExecutable);
+            var apps = new List<AppItem> { app };
+            List<SearchResult> merged = MergeCatalog(main, extra, apps, "微信", 60);
+            Check(merged.Count == 1, "★微信：已核实归属的 .lnk 与 .exe 只保留一条", Convert.ToString(merged.Count));
             Check(merged.Count > 0 && merged[0].Path.IndexOf(".lnk") >= 0, "保留主结果的 .lnk 路径");
+            Check(app.AliasNames.Contains("另一来源的微信"), "保留已合并名称供搜索命中");
+            app.Hidden = true;
+            Check(MergeCatalog(new List<SearchResult>(), extra, apps, "微信", 60).Count == 0, "补充搜索不能重新显示已隐藏应用的别名");
 
-            // Steam：.lnk vs uninstall.exe
-            main = new List<SearchResult> { Make("Steam", @"C:\StartMenu\Steam.lnk", "已安装") };
-            extra = new List<SearchResult> { Make("Steam", @"D:\steam\uninstall.exe", "注册表") };
-            merged = Merge(main, extra, 60);
-            Check(merged.Count == 1, "★Steam：.lnk 与 uninstall.exe 只保留一条", Convert.ToString(merged.Count));
-
-            // QQ：.lnk vs .exe
+            // QQ：未核实的不同安装路径应保持独立。
             main = new List<SearchResult> { Make("QQ", @"C:\StartMenu\QQ.lnk", "已安装") };
             extra = new List<SearchResult> { Make("QQ", @"D:\QQNT\QQ.exe", "注册表") };
             merged = Merge(main, extra, 60);
-            Check(merged.Count == 1, "★QQ：.lnk 与 .exe 只保留一条", Convert.ToString(merged.Count));
+            Check(merged.Count == 2, "★QQ：不同路径且无身份关联时保留两条", Convert.ToString(merged.Count));
 
             // 大小写差异
             main = new List<SearchResult> { Make("Chrome", @"C:\a\chrome.exe", "已安装") };
             extra = new List<SearchResult> { Make("chrome", @"D:\b\chrome.exe", "注册表") };
             merged = Merge(main, extra, 60);
-            Check(merged.Count == 1, "★大小写不同但同名 → 去重", Convert.ToString(merged.Count));
+            Check(merged.Count == 2, "★名称大小写不影响保留不同安装", Convert.ToString(merged.Count));
 
             // 全角/半角：保守键**不合并**（可接受，不误伤更重要）
             main = new List<SearchResult> { Make("ＱＱ", @"C:\a\qq.lnk", "已安装") };
@@ -279,8 +281,10 @@ namespace Clover
                 return;
             }
 
-            string text = File.ReadAllText(Path.Combine(root, "src", "ui", "SearchResultList.cs"),
-                Encoding.UTF8);
+            StringBuilder searchSrc = new StringBuilder();
+            foreach (string sf in Directory.GetFiles(Path.Combine(root, "src", "ui"), "SearchResultList*.cs"))
+                searchSrc.AppendLine(File.ReadAllText(sf, Encoding.UTF8));
+            string text = searchSrc.ToString();
             Check(text.IndexOf("ResultDetail(r)", StringComparison.Ordinal) >= 0,
                 "★每一行渲染来源详情");
             Check(text.IndexOf("r.Source + \" · \" + path", StringComparison.Ordinal) >= 0,
@@ -347,7 +351,7 @@ namespace Clover
             {
                 List<SearchResult> main = MatchCatalogSim(cat, q);
                 List<SearchResult> extra = SystemSearch.Instant(q);
-                List<SearchResult> merged = Merge(main, extra, q, 60);
+                List<SearchResult> merged = MergeCatalog(main, extra, cat.Apps, q, 60);
 
                 // Identity is unique; genuine same-name catalog entries are allowed.
                 Dictionary<string, int> cnt = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -399,14 +403,16 @@ namespace Clover
                 return;
             }
 
-            string text = File.ReadAllText(path, Encoding.UTF8);
+            StringBuilder searchSrc2 = new StringBuilder();
+            foreach (string sf in Directory.GetFiles(Path.Combine(root, "src", "ui"), "SearchResultList*.cs"))
+                searchSrc2.AppendLine(File.ReadAllText(sf, Encoding.UTF8));
+            string text = searchSrc2.ToString();
 
-            Check(text.IndexOf("shown.Add(r.Path)", StringComparison.Ordinal) >= 0,
+            Check(text.IndexOf("shown.Add(AppPaths.Normalize(r.Path))", StringComparison.Ordinal) >= 0,
                 "★实现里仍有路径去重键");
-            Check(text.IndexOf("Trim().ToLowerInvariant()", StringComparison.Ordinal) >= 0,
-                "★实现里用 Trim().ToLowerInvariant() 做名字键（保守键）");
-            Check(text.IndexOf("\"N:\"", StringComparison.Ordinal) >= 0,
-                "★名字键有 N: 前缀（避免与路径键冲突）");
+            Check(text.IndexOf("AppDedup.RepresentedPaths", StringComparison.Ordinal) >= 0
+                && text.IndexOf("a.AliasNames.Exists", StringComparison.Ordinal) >= 0,
+                "★界面沿用目录的来源和别名，不按名称丢弃不同入口");
             Check(text.IndexOf("MaxDisplay", StringComparison.Ordinal) >= 0,
                 "结果上限仍在");
             Check(text.IndexOf("SystemSearch.Instant", StringComparison.Ordinal) >= 0,
@@ -429,6 +435,12 @@ namespace Clover
         }
 
         // ========== 辅助 ==========
+
+        static List<SearchResult> MergeCatalog(List<SearchResult> main, List<SearchResult> extra, List<AppItem> apps, string query, int cap)
+        {
+            var paths = AppDedup.RepresentedPaths(apps);
+            return SearchRanking.Merge(main, extra.FindAll(r => !paths.Contains(AppPaths.Normalize(r.Path))), query, cap);
+        }
 
         static SearchResult Make(string name, string path, string source)
         {

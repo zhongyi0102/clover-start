@@ -85,6 +85,8 @@ namespace Clover
                 if (!result.Success) throw new Exception(result.Message);
             }));
 
+            steps.Add(Do("移除归位的开始菜单入口", delegate { PanelStartShortcut.Remove(Autostart.ExecutablePath(baseDir)); }));
+
             // ---------- 5. 停止看门狗进程 ----------
             // 看门狗是 --guard 模式，特征：进程名相同、但不持有窗口。
             // 关键：必须排除「当前进程」，否则会把自己杀掉（winexe 的 MainWindowHandle 也是 0）。

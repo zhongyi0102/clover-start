@@ -108,7 +108,7 @@ namespace Clover
         /// 拖拽经过时的整面板虚线高亮层 —— **已移除**。
         ///
         /// 保留字段声明会误导后来者以为它还在用。高亮现在统一由
-        /// `deskDropHint` / `filesDropHint` 承担，见 SetDropHighlight。
+        /// `deskDropHint` 承担，见 SetDropHighlight。
         /// </summary>
         // Border dropHighlight;   // 已移除：见 SetDropHighlight 的说明
 
@@ -130,19 +130,11 @@ namespace Clover
         Canvas deskOverlay;
         VirtualDesks virtualDesks;
         DesktopView deskView;
+        PinnedFilesView pinnedFilesView;
         WrapPanel tilePanel;
         WrapPanel deskToolRow;         // 「桌面文件」页顶部按钮行（窄窗口自动换行）
         TextBlock deskNotice;          // 该页的提示行
         Grid deskPanel;                // 该页整体容器（按钮 + 提示 + 画布）
-
-        // ---- 「文件」标签（2-3）----
-        StackPanel filesPanel;         // 整个文件标签的容器
-        WrapPanel filesChipRow;        // 来源胶囊行，窄窗口自然换行
-        WrapPanel filesExtRow;         // 第二行：后缀筛选，窄窗口自然换行
-        StackPanel filesUndoHost;      // 底部撤销提示条容器
-        TextBlock filesNotice;         // 提示行
-        StackPanel filesListPanel;     // 文件列表
-        FilesTabView filesView;        // 逻辑
 
         /// <summary>
         /// 「拖入被跳过项」的提示条。懒创建，挂在跨标签的 `toastHost` 上。
@@ -161,14 +153,11 @@ namespace Clover
         /// </summary>
         DropHint deskDropHint;
 
-        /// <summary>「文件」标签的来源放置提示层（常驻，只切 Visibility）。</summary>
-        DropHint filesDropHint;
         TextBox searchBox;
         TextBlock searchHint;
         TextBlock footerHint;
         TextBlock footerCount;
         Button rescanAppsButton;
-        Button refreshFilesButton;
 
         /// <summary>
         /// 分类栏容器（顶部横条）。
@@ -203,7 +192,7 @@ namespace Clover
         DispatcherTimer viewportIconIdleTimer;
 
         /// <summary>
-        /// 内容层宿主。应用磁贴随骨架一起创建；文件库与桌面收纳的完整控件树
+        /// 内容层宿主。应用磁贴随骨架一起创建；软件管理与桌面收纳的完整控件树
         /// 直到第一次进入对应页面才挂进来。
         /// </summary>
         Grid contentStack;
@@ -392,7 +381,12 @@ namespace Clover
                     if (searchResults != null) searchResults.Clear();
                     CancelVisibleContentLoad();
                     StopSmoothScroll(false);
+                    if (softwareView != null) softwareView.Leave();
                 }
+            };
+            Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e)
+            {
+                if (softwareView != null && softwareView.Busy) e.Cancel = true;
             };
             Closed += delegate
             {
@@ -403,7 +397,7 @@ namespace Clover
                 CancelVisibleContentLoad();
                 StopSmoothScroll(false);
                 if (deskView != null) deskView.Dispose();
-                if (filesView != null) filesView.Dispose();
+                if (softwareView != null) softwareView.Dispose();
                 if (localDesktopWorkspace != null) localDesktopWorkspace.Dispose();
                 try { if (viewportIconIdleTimer != null) viewportIconIdleTimer.Stop(); } catch { }
                 if (commonExpiryTimer != null) commonExpiryTimer.Stop();
@@ -428,7 +422,7 @@ namespace Clover
                 try
                 {
                     if (!IsVisible) return;          // 没显示就不用管
-                    if (!needPosition) return;       // 用户已手动定位过
+                    if (!needPosition || expanded) return;
                     PositionPanel();
                     Ui.Log("几何精确化后重新定位面板");
                 }
@@ -458,6 +452,7 @@ namespace Clover
             Activated += delegate
             {
                 everActivated = true;
+                if (softwareView != null) softwareView.Activate();
                 Ui.Log("Activated");
             };
             // ---- 背景自适应：尺寸或位置变化都要重取景 ----
@@ -483,93 +478,106 @@ namespace Clover
             SizeChanged += delegate { ScheduleBackdropReframe(); };
             LocationChanged += delegate { ScheduleBackdropReframe(); };
 
+            KeyDown += OnSoftwareKey;
+            KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Handled || current == SoftwareCategory) return;
+                if (e.Key == Key.F5 && IsDeskTab(current))
+                {
+                    if (deskView != null && !DeskTransferPending) deskView.Load(current);
+                    if (pinnedFilesView != null) pinnedFilesView.ForceRefresh();
+                    UpdateDeskFooter();
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key != Key.Escape) return;
+                if (dragSourceApp != null) CancelTileDrag();
+                else if (IsDeskTab(current) && deskView != null)
+                {
+                    if (!deskView.IsInteracting && searchBox.Text.Length > 0) searchBox.Clear();
+                    else if (pinnedFilesView != null && pinnedFilesView.IsSpecificPinnedCategory) HidePanel();
+                    else if (!deskView.HandleKey(Key.Escape, Keyboard.Modifiers)) HidePanel();
+                }
+                else HidePanel();
+                e.Handled = true;
+            };
+            PreviewMouseDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ChangedButton == MouseButton.XButton1 && NavigateBack()) e.Handled = true;
+            };
+            PreviewTextInput += delegate(object s, TextCompositionEventArgs e)
+            {
+                // Type-to-Search：在磁贴页直接敲字自动聚焦搜索框并填入，不用先点鼠标。
+                if (IsPanelSheetOpen || current == SoftwareCategory || IsDeskTab(current)) return;
+                if (searchBox == null || searchBox.IsKeyboardFocusWithin) return;
+                if (Keyboard.FocusedElement is TextBox) return;
+                if (string.IsNullOrEmpty(e.Text) || string.IsNullOrWhiteSpace(e.Text)) return;
+                foreach (char ch in e.Text) if (char.IsControl(ch)) return;
+                searchBox.Focus();
+                searchBox.Text = (searchBox.Text ?? "") + e.Text;
+                searchBox.CaretIndex = searchBox.Text.Length;
+                e.Handled = true;
+            };
             PreviewKeyDown += delegate(object s, KeyEventArgs e)
             {
-                if (e.Key == Key.Escape && dragSourceApp != null)
+                Key inputKey = Ui.EffectiveKey(e);
+                if (IsPanelSheetOpen)
                 {
-                    CancelTileDrag();
+                    if (inputKey == Key.Escape) { ClosePanelSheet(); e.Handled = true; }
+                    return;
+                }
+                if (Keyboard.Modifiers == ModifierKeys.Control)
+                {
+                    int targetTab = -1;
+                    if (inputKey == Key.D1 || inputKey == Key.NumPad1) targetTab = 0;
+                    else if (inputKey == Key.D2 || inputKey == Key.NumPad2) targetTab = 1;
+                    else if (inputKey == Key.D3 || inputKey == Key.NumPad3) targetTab = 2;
+                    else if (inputKey == Key.D4 || inputKey == Key.NumPad4) targetTab = 3;
+                    else if (inputKey == Key.Tab && navCats.Count > 1)
+                    {
+                        int curIdx = navCats.IndexOf(current);
+                        targetTab = (curIdx + 1 + navCats.Count) % navCats.Count;
+                    }
+                    if (targetTab >= 0 && targetTab < navCats.Count)
+                    {
+                        if (current != navCats[targetTab]) SwitchCategory(navCats[targetTab]);
+                        e.Handled = true;
+                        return;
+                    }
+                }
+                else if (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && inputKey == Key.Tab && navCats.Count > 1)
+                {
+                    int curIdx = navCats.IndexOf(current);
+                    int targetTab = (curIdx - 1 + navCats.Count) % navCats.Count;
+                    if (current != navCats[targetTab]) SwitchCategory(navCats[targetTab]);
                     e.Handled = true;
                     return;
                 }
-                // 工具按钮与底部链接由自身处理键盘，不能被应用启动快捷键抢走。
-                if (e.Key != Key.Escape && (Keyboard.FocusedElement is Button
-                    || Keyboard.FocusedElement is System.Windows.Documents.Hyperlink)) return;
-                // ---- 「文件」标签优先接管键盘 ----
-                //
-                // 为什么放在最前：文件列表的 ↑↓/Enter/空格/Delete 语义与磁贴完全不同，
-                // 必须先给它机会处理，处理不了（返回 false）再落到下面的磁贴逻辑。
-                //
-                // 搜索框里有焦点时不接管（否则空格会被当预览、Delete 会被当删除）：
-                // 用户正在输入，键盘属于输入框。唯一例外是 Esc —— 仍走分层。
-                bool inSearchBox = searchBox != null && searchBox.IsKeyboardFocusWithin;
-                Key inputKey = Ui.EffectiveKey(e);
-
-                if (current == FilesCategory && filesView != null)
+                else if (((Keyboard.Modifiers == ModifierKeys.Alt && inputKey == Key.Left) || inputKey == Key.BrowserBack) && NavigateBack())
                 {
-                    // Esc：分层处理（预览 → 搜索框 → 选择 → 收起面板）
-                    if (e.Key == Key.Escape)
-                    {
-                        // 1) 预览打开 → 先关预览
-                        if (filesView.IsPreviewOpen)
-                        {
-                            filesView.ClosePreview();
-                            e.Handled = true;
-                            return;
-                        }
-                        // 2) 搜索框有内容 → 清空
-                        if (searchBox != null && searchBox.Text.Length > 0)
-                        {
-                            searchSuppress = true;
-                            try { searchBox.Text = ""; }
-                            finally { searchSuppress = false; }
-                            if (searchHint != null) searchHint.Visibility = Visibility.Visible;
-                            filesView.ApplyFilter("");
-                            e.Handled = true;
-                            return;
-                        }
-                        // 3) 有选中 → 清选择
-                        if (filesView.HandleKey(inputKey, Keyboard.Modifiers))
-                        {
-                            e.Handled = true;
-                            return;
-                        }
-                        // 4) 都清完了 → 交给下面（收起面板）
-                    }
-                    else if (!inSearchBox)
-                    {
-                        // 非 Esc 且焦点不在搜索框 → 交给文件列表
-                        if (filesView.HandleKey(inputKey, Keyboard.Modifiers))
-                        {
-                            e.Handled = true;
-                            return;
-                        }
-                    }
+                    e.Handled = true;
+                    return;
                 }
-
+                if (inputKey == Key.Escape && current == SoftwareCategory && returnCategory != null
+                    && (searchBox == null || searchBox.Text.Length == 0) && NavigateBack())
+                {
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.Escape || current == SoftwareCategory) return;
+                // Buttons and footer links own their keyboard input.
+                if (Keyboard.FocusedElement is Button || Keyboard.FocusedElement is System.Windows.Documents.Hyperlink) return;
+                bool inSearchBox = searchBox != null && searchBox.IsKeyboardFocusWithin;
                 if (IsDeskTab(current) && deskView != null)
                 {
-                    if (e.Key == Key.Escape && !deskView.IsInteracting && searchBox.Text.Length > 0)
+                    if (inSearchBox && inputKey == Key.Enter && pinnedFilesView != null && !pinnedFilesView.IsStoredOnly)
                     {
-                        searchBox.Text = "";
-                        e.Handled = true;
+                        if (pinnedFilesView.OpenFirstVisible()) e.Handled = true;
                         return;
                     }
-                    if ((!inSearchBox || e.Key == Key.Escape) && deskView.HandleKey(inputKey, Keyboard.Modifiers))
-                    {
-                        e.Handled = true;
-                        return;
-                    }
-                    if (e.Key != Key.Escape) return;
-                }
-                if (e.Key == Key.Escape)
-                {
-                    HidePanel();
-                    e.Handled = true;
+                    if (!inSearchBox && deskView.HandleKey(inputKey, Keyboard.Modifiers)) e.Handled = true;
                     return;
                 }
-
-                // 文件库未处理的按键不能落到上一页的应用选择；搜索结果也有自己的列表。
-                if (current == FilesCategory) return;
                 if (searchResultPanel != null && searchResultPanel.Visibility == Visibility.Visible)
                 {
                     if (searchResults != null && searchResults.HandleKey(e.Key, inSearchBox))
@@ -640,7 +648,7 @@ namespace Clover
             {
                 Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
                 {
-                    if (!panelClosed && IsVisible && !expanded) WindowPos.EnsureVisible(this);
+                    if (!panelClosed && IsVisible) RefitPanelToScreen();
                 }));
             }
             const int WM_NCHITTEST = 0x0084;
@@ -762,1369 +770,5 @@ namespace Clover
             Top = fallback.Bottom - Height + 10;
         }
 
-        public void ShowPanel()
-        {
-            // 抑制窗口必须在 Show() 之前武装：Show() 会同步派发 Deactivated，
-            // 之前放在 Show() 之后赋值，导致第一次 Deactivated 完全绕过抑制、面板秒收。
-            suppressDeactivate = DateTime.Now.AddMilliseconds(600);
-
-            // 清空搜索框会触发 TextChanged -> OnSearchChanged -> RenderApps，
-            // 所以先解除事件、清空、再重挂，避免每次打开面板都强制重建全部磁贴。
-            if (current != FilesCategory && searchBox != null && searchBox.Text.Length > 0)
-            {
-                searchSuppress = true;
-                try { searchBox.Text = ""; }
-                finally { searchSuppress = false; }
-            }
-            if (searchHint != null) searchHint.Visibility = searchBox == null || searchBox.Text.Length == 0
-                ? Visibility.Visible : Visibility.Collapsed;
-
-            if (!IsVisible)
-            {
-                // 首次显示前才定位：此时 TaskbarGeometry 已探测完毕
-                if (needPosition)
-                {
-                    // 注意：这里**不清** needPosition。
-                    // 首次定位用的是估算几何值（UIA 探测是异步的，还没回来），
-                    // 要让 GeometryRefined 回调有机会再精修一次。
-                    // 用户手动拖动面板时 SaveLayout 才把 needPosition 清掉。
-                    PositionPanel();
-                }
-                Opacity = Ui.ReducedMotion ? 1 : 0;
-                Show();
-                // 句柄建立后再用物理像素校正一次：构造阶段只能做逻辑坐标预定位，
-                // 混合 DPI 或负坐标副屏必须以这里的 SetWindowPos 结果为准。
-                if (needPosition) PositionPanel();
-                else if (hasSavedLayoutPx) ApplySavedPhysicalLayout();
-            }
-            Activate();
-            IntPtr h = new WindowInteropHelper(this).Handle;
-            if (h != IntPtr.Zero) Native.SetForegroundWindow(h);
-
-            if (Ui.ReducedMotion)
-            {
-                BeginAnimation(OpacityProperty, null);
-                Opacity = 1;
-                if (showShift != null)
-                {
-                    showShift.BeginAnimation(TranslateTransform.YProperty, null);
-                    showShift.Y = 0;
-                }
-            }
-            else
-            {
-                // 复用动画对象，避免反复开关面板持续制造 Clock。
-                if (showAnim == null) showAnim = Ui.ReusableEnter(1, 150);
-                showAnim.From = 0;
-                BeginAnimation(OpacityProperty, showAnim);
-
-                // 只动 RenderTransform，不触发布局重排。
-                if (showShift != null)
-                {
-                    if (showShiftAnim == null) showShiftAnim = Ui.ReusableEnter(0, 160);
-                    showShiftAnim.From = ShowShiftPx;
-                    showShift.BeginAnimation(TranslateTransform.YProperty, showShiftAnim);
-                }
-            }
-
-            if (searchBox != null) searchBox.Focus();
-
-            // Show/Activate 已经完成，此时再排内容。Dispatcher 的 Render 优先级高于
-            // Background，所以窗口骨架会先获得一次真实绘制机会。
-            SchedulePanelContentLoad();
-
-            // 毛玻璃背景：在**动画结束后**再截屏。
-            //
-            // 为什么不能立即做：此刻面板正从透明淡入 + 从下方上移，
-            // 窗口位置还没稳定，截到的背景会错位。
-            // 160 ms 是 showShiftAnim 的时长，加一点余量。
-            RefreshGlassSoon(Ui.ReducedMotion ? 20 : 220);
-
-            // 面板已显示：立即按当前环境恢复/保持暂停；后续变化由自适应定时器接管。
-            RefreshVideoPolicy();
-        }
-
-        /// <summary>
-        /// 首次显示后加载内容；重复打开只在签名变化时重建。
-        /// </summary>
-        void SchedulePanelContentLoad()
-        {
-            try
-            {
-                if (panelClosed || panelContentScheduled) return;
-                panelContentScheduled = true;
-                int loadGeneration;
-                unchecked
-                {
-                    panelContentLoadGeneration++;
-                    if (panelContentLoadGeneration <= 0) panelContentLoadGeneration = 1;
-                    loadGeneration = panelContentLoadGeneration;
-                }
-                if (!firstContentEverReady && !firstContentTimer.Running)
-                    firstContentGeneration = firstContentTimer.Begin();
-
-                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
-                {
-                    if (loadGeneration != panelContentLoadGeneration) return;
-                    panelContentScheduled = false;
-                    if (panelClosed || !IsVisible)
-                    {
-                        CancelVisibleContentLoad();
-                        return;
-                    }
-
-                    RenderAppsIfNeeded();
-                    ScheduleDeferredPanelServices();
-                }));
-            }
-            catch (Exception ex) { Ui.LogError(ex, "安排主面板内容加载"); }
-        }
-
-        /// <summary>
-        /// 取消当前可见周期。若磁贴只创建了一部分，同时让内容签名失效：下一次显示
-        /// 必须从完整快照重建，不能把半成品误认成“内容没变”并提前结束首屏计时。
-        /// </summary>
-        void CancelVisibleContentLoad()
-        {
-            try
-            {
-                unchecked
-                {
-                    panelContentLoadGeneration++;
-                    if (panelContentLoadGeneration <= 0) panelContentLoadGeneration = 1;
-                }
-                panelContentScheduled = false;
-                firstContentTimer.Cancel();
-
-                if (tileRenderPending || pendingRenderApps != null)
-                {
-                    StopDeferredRendering();
-                    renderedSig = "";
-                }
-            }
-            catch { }
-        }
-
-        /// <summary>
-        /// 不影响首帧的服务：外观背景。
-        /// ApplicationIdle 低于磁贴批次的 Background，输入和绘制始终可以插队。
-        /// </summary>
-        void ScheduleDeferredPanelServices()
-        {
-            try
-            {
-                Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(delegate
-                {
-                    if (panelClosed || !IsVisible) return;
-
-                    if (!deferredAppearanceApplied)
-                    {
-                        deferredAppearanceApplied = true;
-                        try { ApplyGlassSetting(); }
-                        catch (Exception ex) { Ui.LogError(ex, "首帧后应用背景设置"); }
-                    }
-
-                }));
-            }
-            catch (Exception ex) { Ui.LogError(ex, "安排首帧后服务"); }
-        }
-
-        /// <summary>磁贴批次完成时记一条真实的首次可用耗时。</summary>
-        void MarkFirstContentReady()
-        {
-            MarkFirstContentReady(firstContentGeneration);
-        }
-
-        void MarkFirstContentReady(int expectedGeneration)
-        {
-            try
-            {
-                if (firstContentEverReady) return;
-                if (!IsVisible) { firstContentTimer.Cancel(); return; }
-                long elapsed;
-                if (!firstContentTimer.TryComplete(expectedGeneration, out elapsed)) return;
-                firstContentEverReady = true;
-                ErrorLog.Log("主面板内容加载完成，用时 " + elapsed + "ms");
-            }
-            catch { }
-        }
-
-        /// <summary>
-        /// 跨页面的撤销/通知条统一挂在 toastHost。文件页面本身仍保留自己的
-        /// filesUndoHost，但桌面清理、隐藏应用和背景故障不能依赖文件页先创建。
-        /// </summary>
-        UndoBar EnsureGeneralUndoBar()
-        {
-            try
-            {
-                if (undoBarForDesktop != null) return undoBarForDesktop;
-                if (toastHost == null) return null;
-
-                undoBarForDesktop = new UndoBar(toastHost);
-                undoBarForDesktop.OnFocusBack = delegate
-                {
-                    try { if (tilePanel != null) tilePanel.Focus(); } catch { }
-                };
-                undoBarForDesktop.OnVisibilityChanged = delegate(bool on)
-                {
-                    try
-                    {
-                        if (toastHost == null) return;
-                        bool otherVisible = dropTipBar != null && dropTipBar.IsVisible;
-                        toastHost.IsHitTestVisible = on || otherVisible;
-                    }
-                    catch { }
-                };
-                return undoBarForDesktop;
-            }
-            catch { return null; }
-        }
-
-        /// <summary>
-        /// 把焦点与前台激活状态抢回面板。
-        ///
-        /// ── 什么时候需要 ──
-        ///
-        /// 调用任何 Shell 模态操作之后：`SHFileOperation`（回收站删除）、
-        /// `SHObjectProperties`（属性对话框）、`OpenAs_RunDLL`（打开方式）。
-        /// 这些操作由 explorer.exe 代理执行，会让面板失去前台激活状态 ——
-        /// 表现就是"删完文件后键盘不响应、面板标题栏变灰"。
-        ///
-        /// ── 为什么不能只调 Activate() ──
-        ///
-        /// WPF 的 `Activate()` 走的是 `SetForegroundWindow`，但 Windows 有
-        /// **前台锁定**（foreground lock）：非前台进程调它会被静默忽略。
-        /// 实测删除后立刻 `Activate()` 经常无效。
-        ///
-        /// 可靠做法是组合：
-        ///   1. `Activate()` —— 常规路径
-        ///   2. `ShowWindow(SW_RESTORE)` —— 防御性（若被最小化）
-        ///   3. `SetForegroundWindow` —— 真正抢前台
-        ///   4. 仍失败 → `Topmost` 抖动，强制提到 Z 序顶端
-        ///
-        /// 最后把焦点还给操作来源；没有指定来源时默认回到搜索框。
-        /// </summary>
-        public void ReActivate(IInputElement focusTarget = null)
-        {
-            try
-            {
-                if (!IsVisible) return;
-
-                Activate();
-
-                IntPtr h = IntPtr.Zero;
-                try { h = new WindowInteropHelper(this).Handle; }
-                catch { }
-
-                if (h != IntPtr.Zero)
-                {
-                    try { Native.ShowWindow(h, 9 /* SW_RESTORE */); } catch { }
-
-                    bool ok = false;
-                    try { ok = Native.SetForegroundWindow(h); } catch { }
-
-                    if (!ok)
-                    {
-                        try
-                        {
-                            bool wasTop = Topmost;
-                            Topmost = true;
-                            Topmost = wasTop;
-                        }
-                        catch { }
-                    }
-                }
-
-                if (focusTarget != null)
-                {
-                    try { Keyboard.Focus(focusTarget); } catch { }
-                }
-                else if (searchBox != null)
-                {
-                    try { searchBox.Focus(); } catch { }
-                }
-            }
-            catch (Exception ex)
-            {
-                try { Ui.LogError(ex, "重新激活面板"); } catch { }
-            }
-        }
-
-        /// <summary>
-        /// 按毛玻璃开关调整面板背景的不透明度。
-        ///
-        /// 核心问题：面板背景（root.Background = Ui.Bg）是**不透明**的，
-        /// 它会盖在毛玻璃图上面，让图完全看不见。
-        /// 所以开毛玻璃时必须把背景改成半透明 —— 但要保留足够的不透明度，
-        /// 否则文字会直接压在模糊的壁纸上、对比度不够。
-        ///
-        /// 取值依据：
-        ///   · 毛玻璃 80% → 背景留 72% 不透明 → 壁纸色透出约 28%
-        ///     这个比例下背景色仍主导，文字对比度基本不受影响
-        ///   · 毛玻璃越浓，背景越透
-        ///   · 关闭毛玻璃（0）→ 背景恢复完全不透明
-        /// </summary>
-        void ApplyGlassTint()
-        {
-            try
-            {
-                Border root = rootBorder;
-                if (root == null) return;
-
-                if (settings != null && settings.AutoAppearance)
-                { root.Background = Ui.Bg; return; }
-
-                int g = settings == null ? 0 : settings.GlassOpacity;
-                if (g <= 0)
-                {
-                    // 关闭：恢复不透明纯色
-                    root.Background = Ui.Bg;
-                    return;
-                }
-
-                // 底色不透明度 = 多少"面板色"盖在壁纸上。
-                //
-                // ── 系数为什么从 0.50 提到 0.68 ──
-                //
-                // 0.50 时壁纸只透出 22%（glassOpacity=45），叠上 12px 视觉模糊
-                // 和 10% 染色后，背景只剩一层极淡色晕 —— 实测把面板从 471,223
-                // 移到 211,223，背景图确实换了（采样 R255→R204），
-                // 但肉眼完全看不出，用户会以为"自适应没生效"。
-                //
-                // 0.68 后的透过率：
-                //   浓度 20 → 14%    45 → 31%    60 → 41%
-                //   浓度 80 → 54%   100 → 68%
-                // 比 0.50 明显更透，但没到 0.78 那种"亮壁纸全白"的程度。
-                //
-                // 注意：这是与具体壁纸相关的经验值。壁纸极亮时仍会偏白，
-                // 那属于"用户该换个壁纸或调低浓度"的范围，不是代码问题。
-                double alpha = 1.0 - (g / 100.0) * 0.68;
-                // 下限 0.30（透过 70%）：浓度拉到 100 时也不至于完全透明。
-                if (alpha < 0.30) alpha = 0.30;
-
-                // 用 Ui.Bg 的颜色 + 自定义 alpha 建一个新刷子。
-                // 不能直接改 Ui.Bg 的 Color —— 那是全局共享刷子，
-                // 改了会影响所有窗口。
-                Color c = Ui.Bg.Color;
-                SolidColorBrush b = new SolidColorBrush(
-                    Color.FromArgb((byte)Math.Round(alpha * 255), c.R, c.G, c.B));
-                b.Freeze();
-                root.Background = b;
-            }
-            catch (Exception ex)
-            {
-                Ui.LogError(ex, "应用毛玻璃底色");
-            }
-        }
-
-        /// <summary>
-        /// 背景重取景的合并调度：250ms 内的多次尺寸/位置变化只触发一次刷新。
-        ///
-        /// 与 RefreshGlassSoon(220) 的区别：那个用于弹出动画后的首次取景，
-        /// 这个用于拖动/缩放过程中的持续跟随 —— 间隔更短、且不注入参数
-        /// （外观参数没变，只换背景图）。
-        /// </summary>
-        DispatcherTimer reframeTimer;
-        void ScheduleBackdropReframe()
-        {
-            try
-            {
-                if (glassBackdrop == null || settings == null || EffectiveGlassOpacity <= 0) return;
-                if (!IsVisible) return;
-
-                if (reframeTimer == null)
-                {
-                    reframeTimer = new DispatcherTimer();
-                    reframeTimer.Interval = TimeSpan.FromMilliseconds(250);
-                    reframeTimer.Tick += delegate
-                    {
-                        reframeTimer.Stop();
-                        // 直接 Refresh()：外层 ScheduleBackdropReframe 已经
-                        // 做过 250ms 合并，再走 RefreshSoon 的 1.2s 定时器会把
-                        // 灵敏度吃掉（拖完后背景要近 1.5 秒才对齐）。
-                        try { glassBackdrop.Refresh(); } catch { }
-                    };
-                }
-                reframeTimer.Stop();
-                reframeTimer.Start();
-            }
-            catch { }
-        }
-        /// <summary>
-        /// 延迟刷新毛玻璃背景。
-        ///
-        /// 用 DispatcherTimer 而不是 Thread.Sleep：界面线程不能阻塞。
-        /// 延迟是为了等弹出动画（160 ms）跑完、窗口位置稳定后再截屏。
-        /// </summary>
-        void RefreshGlassSoon(int delayMs)
-        {
-            try
-            {
-                if (glassBackdrop == null) return;
-                if (settings == null || EffectiveGlassOpacity <= 0) return;
-
-                // 外观参数必须在这里也注入 —— 否则启动后 blur/tint/brightness 全是默认值
-                InjectGlassParams();
-                glassBackdrop.OpacityPercent = EffectiveGlassOpacity;
-                glassBackdrop.CornerRadius = Ui.R.Lg;
-                ApplyGlassTint();
-
-                DispatcherTimer t = new DispatcherTimer();
-                t.Interval = TimeSpan.FromMilliseconds(delayMs);
-                t.Tick += delegate
-                {
-                    t.Stop();
-                    if (!IsVisible) return;
-                    glassBackdrop.Refresh();
-
-                    // ★ 毛玻璃层刚建出来（Refresh 里 Attach），此时它在索引 0，
-                    //   会把之前插好的视频层盖住 —— 立刻重新校正层级
-                    if (videoBackdrop != null) videoBackdrop.VerifyLayer();
-                };
-                t.Start();
-            }
-            catch (Exception ex)
-            {
-                Ui.LogError(ex, "调度毛玻璃刷新");
-            }
-        }
-
-        /// <summary>弹出时面板从下方升起的距离（像素）。</summary>
-        const double ShowShiftPx = 8;
-
-        DoubleAnimation showAnim;
-        /// <summary>面板整体的位移变换（弹出/收起动画用），由 BuildUi 建立。</summary>
-        TranslateTransform showShift;
-        DoubleAnimation showShiftAnim;
-        DoubleAnimation hideShiftAnim;
-
-        /// <summary>
-        /// 原来的自动收起：延迟到本调度周期之后确认，仍非激活才收起。
-        /// </summary>
-        void ScheduleAutoHide()
-        {
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
-            {
-                try
-                {
-                    if (!IsVisible) return;
-                    if (taskMenuOpen) return;
-                    if (DeskTransferPending || (deskView != null && deskView.IsInteracting)) return;
-                    if (DateTime.Now < suppressDeactivate) return;
-                    if (trigger != null && trigger.IsActive) return;
-                    if (!everActivated) return;
-                    if (IsActive) return;
-                    if (dragOverPanel) return;          // 拖拽在面板上，别收
-                    if (Native.IsLeftButtonDown()) { StartDragWatch(); return; }
-                    HidePanel();
-                }
-                catch (Exception ex) { Ui.LogError(ex, "自动收起面板"); }
-            }));
-        }
-
-        /// <summary>
-        /// 左键按住时启动短周期轮询：每 80ms 看一次左键是否松开。
-        ///
-        /// 松手后：面板重新激活 / 鼠标仍在面板内 / 拖拽仍在面板上 → 不收起；
-        /// 否则走原来的隐藏逻辑。
-        ///
-        /// 兜底：轮询超过 DragWatchLimit（30 秒）强制停表并按常规逻辑判断，
-        /// 避免 GetAsyncKeyState 状态异常时面板永远收不起来。
-        /// </summary>
-        void StartDragWatch()
-        {
-            try
-            {
-                if (dragWatchTimer == null)
-                {
-                    dragWatchTimer = new DispatcherTimer();
-                    dragWatchTimer.Interval = TimeSpan.FromMilliseconds(80);
-                    dragWatchTimer.Tick += delegate { OnDragWatchTick(); };
-                }
-
-                dragWatchStart = DateTime.Now;
-                if (!dragWatchTimer.IsEnabled) dragWatchTimer.Start();
-            }
-            catch (Exception ex) { Ui.LogError(ex, "启动拖放轮询"); }
-        }
-
-        void StopDragWatch()
-        {
-            try { if (dragWatchTimer != null) dragWatchTimer.Stop(); } catch { }
-        }
-
-        void OnDragWatchTick()
-        {
-            try
-            {
-                if (!IsVisible) { StopDragWatch(); return; }
-
-                // 兜底超时：标志可能卡住，强制结束轮询
-                if (DateTime.Now - dragWatchStart > DragWatchLimit)
-                {
-                    Ui.Log("拖放轮询超时（" + DragWatchLimit.TotalSeconds + "s），强制结束");
-                    StopDragWatch();
-                    dragOverPanel = false;
-                    ScheduleAutoHide();
-                    return;
-                }
-
-                // 左键还按着 → 继续等
-                if (Native.IsLeftButtonDown()) return;
-
-                // ---- 松手了 ----
-                StopDragWatch();
-
-                // 拖拽标志清掉（Drop 可能没触发，这里兜底）
-                dragOverPanel = false;
-
-                // 面板重新激活 → 不收
-                if (IsActive) { Ui.Log("松手后面板已激活，不收起"); return; }
-                if (DeskTransferPending || (deskView != null && deskView.IsInteracting)) return;
-
-                // 鼠标仍在面板范围内 → 不收
-                if (IsMouseOverPanel()) { Ui.Log("松手后鼠标仍在面板内，不收起"); return; }
-
-                Ui.Log("松手后鼠标在面板外，收起");
-                HidePanel();
-            }
-            catch (Exception ex) { Ui.LogError(ex, "拖放轮询"); StopDragWatch(); }
-        }
-
-        /// <summary>鼠标光标当前是否落在面板窗口范围内（屏幕坐标）。</summary>
-        /// <summary>
-        /// 拖拽经过时在内容区画一圈虚线，提示"可以放这里"。
-        ///
-        /// 用 Border 而不是改面板边框：面板的边框是玻璃层的一部分，
-        /// 改它会影响圆角与阴影。
-        /// </summary>
-        // ========== 拖放事件处理 ==========
-        //
-        // 全部挂在窗口级（见构造里的接线），所以整个客户区只有一个拖放目标。
-        // 高亮层是常驻的，这里只切 Visibility，不增删子元素。
-
-        void OnPanelDragEnter(DragEventArgs e)
-        {
-            try
-            {
-                dragOverPanel = true;
-                StopDragWatch();          // 已经进来了，不用再轮询
-
-                bool internalDrag = HasAnyInternalDrag(e);
-                e.Effects = ResolveDropEffect(e, internalDrag);
-
-                // 只有「这一页真的会接收」时才点亮 DropHint。
-                // 否则在「常用」「全部」页拖文件进来，光标是禁止的、
-                // 却有个提示框在说"松开即可放入"—— 自相矛盾。
-                bool accepts = e.Effects != DragDropEffects.None;
-                if (!internalDrag && accepts && current == FilesCategory && filesView != null)
-                    filesView.SetDropCue(true);
-                SetDropHighlight(!internalDrag && accepts);
-                UpdateDeskDragPreview(e, e.Effects);
-
-                e.Handled = true;
-                Ui.Log(internalDrag ? "DragEnter（内部拖出，不高亮）" : "DragEnter");
-            }
-            catch (Exception ex) { Ui.LogError(ex, "DragEnter"); }
-        }
-
-        void OnPanelDragOver(DragEventArgs e)
-        {
-            try
-            {
-                dragOverPanel = true;
-
-                // DragOver 在拖放期间每几十毫秒触发一次，**每次赋值 e.Effects
-                // 都会让系统重画光标**。只在结果真的变了时才写 ——
-                // 这是拖放循环里最容易被忽略的一处开销。
-                DragDropEffects want = ResolveDropEffect(e, HasAnyInternalDrag(e));
-                if (e.Effects != want) e.Effects = want;
-
-                SetDropHighlight(want != DragDropEffects.None);
-                UpdateDeskDragPreview(e, want);
-                e.Handled = true;
-            }
-            catch { }
-        }
-
-        /// <summary>
-        /// 把「内部/外部 + 有没有文件 + 当前页收不收」翻译成 WPF 的光标效果。
-        ///
-        /// 判定本身在 `DropCursor.Resolve`（core，纯函数，可单测）；
-        /// 这里只做两件事：取三个输入、把结果映射成 WPF 枚举。
-        ///
-        /// ── 内部拖动与外部拖动的区分 ──
-        ///
-        /// `HasInternalDesktopDrag(e)` 检查 DataObject 里有没有
-        /// `DesktopDragGesture.InternalDataFormat`（`BeginDragOut` 里设的）。
-        /// 内部拖动带这个格式标记，外部文件拖入没有 —— 这是唯一可靠的区分方式，
-        /// 不能靠"有没有 FileDrop"判断（内部拖动也可能带 FileDrop）。
-        /// </summary>
-        DragDropEffects ResolveDropEffect(DragEventArgs e, bool internalDrag)
-        {
-            try
-            {
-                bool hasFiles = HasFiles(e);
-                bool accepts = DropCursor.PageAcceptsDrop(current, IsDeskTab(current));
-                if (!internalDrag && hasFiles && IsDeskTab(current))
-                {
-                    string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-                    if (paths == null || paths.Length == 0 || DeskTransferPending) return DragDropEffects.None;
-                    foreach (string path in paths)
-                        if (!DeskImporter.IsFromDesktop(path)) return DragDropEffects.None;
-                    DropCursor.Effect desktopEffect = DropCursor.ResolveDesktop(true, DeskTransferPending,
-                        (e.KeyStates & DragDropKeyStates.ControlKey) != 0,
-                        (e.AllowedEffects & DragDropEffects.Copy) != 0,
-                        (e.AllowedEffects & DragDropEffects.Move) != 0);
-                    return desktopEffect == DropCursor.Effect.Move ? DragDropEffects.Move
-                        : desktopEffect == DropCursor.Effect.Copy ? DragDropEffects.Copy : DragDropEffects.None;
-                }
-
-                DropCursor.Effect eff = DropCursor.Resolve(internalDrag, hasFiles, accepts);
-                return eff == DropCursor.Effect.Copy && (e.AllowedEffects & DragDropEffects.Copy) != 0
-                    ? DragDropEffects.Copy
-                    : DragDropEffects.None;
-            }
-            catch { return DragDropEffects.None; }
-        }
-
-        void UpdateDeskDragPreview(DragEventArgs e, DragDropEffects effect)
-        {
-            if (!IsDeskTab(current) || footerHint == null) return;
-            if (effect == DragDropEffects.None) { UpdateContextChrome(); return; }
-            string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (paths == null) return;
-            string text = (effect == DragDropEffects.Copy ? "复制到收纳" : "移入收纳")
-                + " · " + paths.Length + " 项，应用与未知入口会跳过 · Ctrl 复制";
-            if (footerHint.Text != text) footerHint.Text = text;
-        }
-
-        /// <summary>
-        /// 拖拽离开。
-        ///
-        /// ★ 不信任事件本身：拖过子元素边界时系统会派发假的 DragLeave。
-        /// 以光标是否真的在窗口矩形内为准 —— 在里面就当没离开。
-        /// </summary>
-        void OnPanelDragLeave(DragEventArgs e)
-        {
-            try
-            {
-                if (IsMouseOverPanel())
-                {
-                    // 还在面板上，忽略这次 Leave
-                    e.Handled = true;
-                    return;
-                }
-
-                // 内部拖出一旦离开窗口，马上清理自己的拖放状态；
-                // 后续由 80ms 轮询等松手，面板不会中途消失。
-                if (HasInternalDesktopDrag(e) && !IsMouseOverPanel())
-                {
-                    dragOverPanel = false;
-                    SetDropHighlight(false);
-                    StartDragWatch();
-                    Ui.Log("DragLeave（内部拖出）");
-                    e.Handled = true;
-                    return;
-                }
-
-                // 左键还按着 → 外部拖入可能只是掠过边界，等松手再说
-                if (Native.IsLeftButtonDown())
-                {
-                    e.Handled = true;
-                    return;
-                }
-
-                dragOverPanel = false;
-                SetDropHighlight(false);
-                UpdateContextChrome();
-                Ui.Log("DragLeave（真的离开）");
-            }
-            catch (Exception ex) { Ui.LogError(ex, "DragLeave"); }
-        }
-
-        void OnPanelDrop(DragEventArgs e)
-        {
-            try
-            {
-                dragOverPanel = false;
-                StopDragWatch();
-                SetDropHighlight(false);
-                UpdateContextChrome();
-
-                if (!HasFiles(e)) { e.Handled = true; return; }
-
-                // ---- 内部拖动：一律不处理落下 ----
-                //
-                // 两种内部拖动都会带 FileDrop，所以必须在「有文件」之后、
-                // 业务分支之前拦掉，否则：
-                //   · 「文件」页拖出的文件会被当成"新来源文件夹"去校验
-                //     → 弹「没有放入任何文件，跳过 1 个不是文件夹」
-                //   · 桌面页拖出的图标会被 DeskImporter 再搬一次
-                //
-                // 光标在 DragEnter/DragOver 里已经显示禁止了（Effects=None），
-                // 这里只是兜底 —— 某些目标仍可能在 Effects=None 时派发 Drop。
-                if (HasAnyInternalDrag(e))
-                {
-                    Ui.Log("Drop 忽略：内部拖动（" + current + "）");
-                    e.Handled = true;
-                    return;
-                }
-
-                // ---- 「文件」标签：拖文件夹进来加来源 ----
-                //
-                // 与「桌面文件」页的语义完全不同：那边是把文件**搬进去**，
-                // 这边只是**记录路径**（不搬、不复制、不递归统计）。
-                // 所以单独一个分支，早于下面的桌面判断。
-                if (current == FilesCategory)
-                {
-                    string[] fp = null;
-                    try { fp = e.Data.GetData(DataFormats.FileDrop) as string[]; }
-                    catch { }
-                    e.Handled = true;
-                    if (fp == null || fp.Length == 0) return;
-
-                    if (filesView == null) return;
-                    string msg = filesView.HandleFolderDrop(fp);
-                    if (!string.IsNullOrEmpty(msg)) ShowToast(msg);
-                    return;
-                }
-
-                // 只在虚拟桌面标签里接收：应用磁贴没有"落位"概念
-                if (!IsDeskTab(current) || deskView == null)
-                {
-                    Ui.Log("Drop 忽略：当前不是虚拟桌面标签（" + current + "）");
-                    e.Handled = true;
-                    return;
-                }
-
-                string[] paths = null;
-                try { paths = e.Data.GetData(DataFormats.FileDrop) as string[]; }
-                catch { }
-                if (paths == null || paths.Length == 0) { e.Handled = true; return; }
-                foreach (string path in paths)
-                {
-                    if (DeskImporter.IsFromDesktop(path)) continue;
-                    ShowToast("外部文件／文件夹来源请使用文件库；桌面收纳只与真实桌面转移内容");
-                    e.Handled = true;
-                    return;
-                }
-                if (DeskTransferPending) { e.Handled = true; return; }
-
-                EnsureVirtualDesks();
-                string dest = virtualDesks == null ? null : virtualDesks.FolderOf(current);
-                if (string.IsNullOrEmpty(dest)) { e.Handled = true; return; }
-
-                // 松手坐标（相对 canvas，已是 DIP）
-                double dropX = 0, dropY = 0;
-                try
-                {
-                    Point p = e.GetPosition(deskCanvas);
-                    dropX = p.X;
-                    dropY = p.Y;
-                }
-                catch { }
-
-                DragDropEffects effect = ResolveDropEffect(e, false);
-                if (effect == DragDropEffects.None) { e.Handled = true; return; }
-                e.Effects = effect;
-                bool copy = effect == DragDropEffects.Copy;
-                string dropDesk = current;
-                RunDeskTransfer(copy ? "复制到收纳" : "移入收纳", delegate
-                {
-                    return DeskImporter.Import(paths, dest, null,
-                        copy ? DeskImporter.ImportMode.Copy : DeskImporter.ImportMode.Move);
-                }, delegate(DeskImporter.Result r)
-                {
-                Ui.Log("Drop 导入: 成功 " + r.ImportedCount
-                    + " / 跳过 " + r.SkippedCount
-                    + " / 失败 " + r.Failed.Count);
-
-                if (r.AnyImported)
-                {
-                    deskView.ReloadAndPlace(dropDesk, r.Imported, dropX, dropY);
-                    if (virtualDesks != null) virtualDesks.Save();
-
-                }
-
-                // 失败才用模态框（少数场景，必须让用户看见）；
-                // 被跳过（.exe/.lnk 等）改用底部提示条，非阻塞。
-                if (!r.AllOk)
-                {
-                    string detail = "";
-                    for (int i = 0; i < r.Failed.Count && i < 5; i++)
-                    {
-                        detail += "\r\n  · " + r.Failed[i];
-                        if (i < r.Reasons.Count && !string.IsNullOrEmpty(r.Reasons[i]))
-                            detail += "（" + r.Reasons[i] + "）";
-                    }
-                    MessageBox.Show(this,
-                        r.Failed.Count + " 个文件未能移入：" + detail,
-                        AppBrand.Text("四叶草 · 拖入"),
-                        MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-
-                // ---- 被跳过的项：汇总成一句话，非阻塞 ----
-                //
-                // 这是**行为变化**：以前 .exe/.lnk 静默跳过，用户拖 5 个进来
-                // 只出现 3 个会以为程序坏了。现在告知，但不逐个列文件名 ——
-                // 拖 20 个快捷方式进来时逐条列会占满整屏。
-                ShowDropSkipTip(r);
-                SetDeskNotice((copy ? "已复制 " : "已移入 ") + r.ImportedCount + " 项"
-                    + (r.SkippedCount > 0 ? "；应用或无法识别的入口留在原处" : ""));
-                });
-
-                // 核对式搬运由本程序的后台任务完整负责。
-                // 不向拖出方返回 Move 承诺，否则它可能在核对完成前自行删除源。
-                e.Effects = DragDropEffects.None;
-                e.Handled = true;
-            }
-            catch (Exception ex) { Ui.LogError(ex, "Drop"); }
-        }
-
-        /// <summary>
-        /// 弹一条底部提示（非阻塞，5 秒自动消失）。没有拒绝项时什么都不做。
-        ///
-        /// 文案由调用方用 `DropSpec.BuildSummary` 生成，这里只负责显示。
-        /// </summary>
-        void ShowToast(string text)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(text)) return;
-
-                // 宿主：跨标签的 toastHost（「桌面文件」页也看得见）
-                if (dropTipBar == null && toastHost != null)
-                {
-                    dropTipBar = new UndoBar(toastHost);
-                    dropTipBar.OnFocusBack = delegate
-                    {
-                        try { if (deskCanvas != null) deskCanvas.Focus(); } catch { }
-                    };
-                    // 提示条消失后把容器命中关回去，别挡住底下的按钮
-                    dropTipBar.OnVisibilityChanged = delegate(bool on)
-                    {
-                        try
-                        {
-                            if (toastHost == null) return;
-                            bool otherVisible = undoBarForDesktop != null && undoBarForDesktop.IsVisible;
-                            toastHost.IsHitTestVisible = on || otherVisible;
-                        }
-                        catch { }
-                    };
-                }
-                if (dropTipBar == null) return;
-
-                dropTipBar.Show(text, null);
-                Ui.Log("提示: " + text);
-            }
-            catch (Exception ex) { Ui.LogError(ex, "显示提示条"); }
-        }
-
-        /// <summary>
-        /// 把「被跳过的项」汇总成一条底部提示（不抢焦点，时长沿用 UndoBar 的 5 秒）。
-        ///
-        /// 没有任何跳过项时不显示 —— 全部成功不该弹一句「跳过 0 个」。
-        /// 文案由 `DropSpec.BuildSummary` 生成（纯函数，可单测），这里只负责显示。
-        /// </summary>
-        void ShowDropSkipTip(DeskImporter.Result r)
-        {
-            try
-            {
-                if (r == null || r.SkippedReasons == null || r.SkippedReasons.Count == 0) return;
-
-                // 还原成 DropSpec.Rejected 列表（BuildSummary 的入参类型）
-                List<DropSpec.Rejected> rejected = new List<DropSpec.Rejected>();
-                for (int i = 0; i < r.SkippedReasons.Count; i++)
-                {
-                    DropSpec.Rejected one = new DropSpec.Rejected();
-                    one.Reason = r.SkippedReasons[i];
-                    one.Name = i < r.Skipped.Count ? r.Skipped[i] : "";
-                    one.Ext = i < r.SkippedExts.Count ? r.SkippedExts[i] : "";
-                    rejected.Add(one);
-                }
-
-                string text = DropSpec.BuildSummary(r.ImportedCount, rejected);
-                ShowToast(text);
-            }
-            catch (Exception ex) { Ui.LogError(ex, "显示拖入提示"); }
-        }
-
-        static bool HasInternalDesktopDrag(DragEventArgs e)
-        {
-            try
-            {
-                return e.Data != null
-                    && e.Data.GetDataPresent(DesktopDragGesture.InternalDataFormat);
-            }
-            catch { return false; }
-        }
-
-        /// <summary>
-        /// 是不是「文件」页自己拖出的文件。
-        ///
-        /// 与 <see cref="HasInternalDesktopDrag"/> 分开判：
-        ///   · 桌面页拖出 → 拖出去后面板该收起（StartDragWatch 的逻辑）
-        ///   · 文件页拖出 → 是复制，用户往往还要回来，不该收起
-        ///
-        /// 两者**都算内部拖动**（光标判定时用 IsInternalDrag 合并），
-        /// 但只有桌面页那个会触发 DragLeave 的收起逻辑。
-        /// </summary>
-        static bool HasInternalFilesDrag(DragEventArgs e)
-        {
-            try
-            {
-                return e.Data != null
-                    && e.Data.GetDataPresent(DropCursor.InternalFilesFormat);
-            }
-            catch { return false; }
-        }
-
-        /// <summary>这次拖拽是不是本程序发起的（任一内部标记）。</summary>
-        static bool HasAnyInternalDrag(DragEventArgs e)
-        {
-            return DropCursor.IsInternalDrag(
-                HasInternalDesktopDrag(e), HasInternalFilesDrag(e));
-        }
-
-        static bool HasFiles(DragEventArgs e)
-        {
-            try
-            {
-                return e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop);
-            }
-            catch { return false; }
-        }
-
-        /// <summary>
-        /// 切换拖放高亮。
-        ///
-        /// ── 只驱动 DropHint，不再有面板级虚线 ──
-        ///
-        /// 原来这里还会切一个铺满整个内容区的虚线 `dropHighlight`。
-        /// 去掉的理由：
-        ///
-        ///   · 它在「常用」「全部」这些**根本不接收文件**的页也会亮
-        ///     （`OnPanelDrop` 在 :1189 直接 return），等于承诺了接收却忽略
-        ///   · 它的底色是硬编码的 `Color.FromArgb(24, 56, 140, 72)`
-        ///     （浅色主题的绿），深色主题下边框青蓝、底色绿，两者打架
-        ///   · 有 DropHint 的页（桌面文件 / 文件）本来就有局部高亮，
-        ///     面板级虚线是冗余
-        ///
-        /// ── 保留的语义 ──
-        ///
-        /// `SetDropHighlight(!internalDrag)` 的内部拖动不高亮语义**完全保留**：
-        /// 内部拖动（磁贴排序、图标拖动）不点亮任何 DropHint。
-        /// </summary>
-        void SetDropHighlight(bool on)
-        {
-            try
-            {
-                // 空桌面提示层（它自己不接收事件，由这里驱动）
-                if (deskDropHint != null && deskDropHint.Visible)
-                    deskDropHint.SetActive(on);
-
-                // 「文件」标签的来源提示层同理
-                if (current == FilesCategory && filesView != null)
-                    filesView.SetDropCue(on);
-                else if (filesDropHint != null && filesDropHint.Visible)
-                    filesDropHint.SetActive(on);
-            }
-            catch (Exception ex) { Ui.LogError(ex, "拖放高亮"); }
-        }
-
-        /// <summary>
-        /// 按「当前桌面有几项」决定空状态提示层的显隐。
-        ///
-        /// 有内容 → 隐藏（不然会盖在图标上）；0 项 → 显示。
-        /// 只在「桌面文件」页有意义，切走时由 RenderDeskTab 的显隐逻辑一并处理。
-        /// </summary>
-        void UpdateDeskDropHint(int itemCount)
-        {
-            try
-            {
-                if (deskDropHint == null) return;
-
-                bool empty = itemCount <= 0;
-                deskDropHint.SetVisible(empty);
-
-                // 隐藏时 SetVisible 内部已经清掉高亮态；
-                // 显示时如果正拖着文件进来，要立刻是高亮态。
-                if (empty && dragOverPanel)
-                    deskDropHint.SetActive(true);
-            }
-            catch (Exception ex) { Ui.LogError(ex, "更新放置提示"); }
-        }
-        bool IsMouseOverPanel()
-        {
-            try
-            {
-                Native.POINT p;
-                if (!Native.GetCursorPos(out p)) return false;
-
-                Native.RECT r;
-                IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                if (!Native.GetWindowRectPhysical(hwnd, out r)) return false;
-
-                return p.X >= r.Left && p.X <= r.Right
-                    && p.Y >= r.Top && p.Y <= r.Bottom;
-            }
-            catch { return false; }
-        }
-
-        public void HidePanel()
-        {
-            if (searchDebounce != null) searchDebounce.Stop();
-            if (searchResults != null) searchResults.Clear();
-            CancelTileDrag();
-            Ui.Log("HidePanel, visible=" + IsVisible);
-            CancelVisibleContentLoad();
-            if (!IsVisible) return;
-
-            // 开始收起就暂停视频，不等淡出完成，也不浪费后台解码。
-            try { if (videoBackdrop != null) videoBackdrop.ApplyPolicy(false, false, VideoBackdrop.IsOnBattery()); }
-            catch { }
-            SaveLayout();
-            if (Ui.ReducedMotion)
-            {
-                BeginAnimation(OpacityProperty, null);
-                Opacity = 1;
-                if (showShift != null)
-                {
-                    showShift.BeginAnimation(TranslateTransform.YProperty, null);
-                    showShift.Y = 0;
-                }
-                Hide();
-                return;
-            }
-            // 复用单个动画对象，避免每次隐藏都新建 DoubleAnimation + Clock
-            // （实测反复开关面板会造成托管堆持续增长）。
-            if (hideAnim == null)
-            {
-                // EaseIn：慢起快收，走得干脆（出场比入场略快，观感上"收"得利落）
-                hideAnim = Ui.ReusableExit(0, 110);
-                hideAnim.Completed += delegate
-                {
-                    BeginAnimation(OpacityProperty, null);
-                    Hide();
-                };
-            }
-            hideAnim.From = Opacity;
-            BeginAnimation(OpacityProperty, hideAnim);
-
-            // 收起时向下方滑出一点，与弹出的上移对称（观感上"缩回去"而不是"凭空消失"）。
-            //
-            // 注意：目标值是 +ShowShiftPx（往下），不是 0 —— 静止位置本来就是 0，
-            // 动画到 0 等于什么都没做。滑走停在下方，下次 ShowPanel 再从 +ShowShiftPx
-            // 动画回 0，两边首尾相接。
-            if (showShift != null)
-            {
-                if (hideShiftAnim == null)
-                {
-                    hideShiftAnim = Ui.ReusableExit(0, 110);
-                }
-                hideShiftAnim.From = showShift.Y;
-                hideShiftAnim.To = ShowShiftPx;
-                showShift.BeginAnimation(TranslateTransform.YProperty, hideShiftAnim);
-            }
-        }
-
-        DoubleAnimation hideAnim;
-
-        void ToggleExpand()
-        {
-            try
-            {
-                if (!expanded)
-                {
-                    normalRect = new Rect(Left, Top, Width, Height);
-                    IntPtr h = new WindowInteropHelper(this).Handle;
-                    hasNormalRectPx = h != IntPtr.Zero
-                        && Native.GetWindowRectPhysical(h, out normalRectPx)
-                        && normalRectPx.Right > normalRectPx.Left
-                        && normalRectPx.Bottom > normalRectPx.Top;
-                    expanded = true;
-                    edgeMargin = 0;
-                    rootBorder.Margin = new Thickness(0);
-                    rootBorder.CornerRadius = new CornerRadius(0);
-                    // 最大化时铺满工作区：外层也要去掉投影，否则阴影会溢出到屏幕外
-                    // （外层没有 Margin，投影会画在窗口边界之外，看起来像屏幕边缘发黑）
-                    SetShadowHostEffect(false);
-                    Native.MONITORINFO monitor;
-                    if (h != IntPtr.Zero && Native.TryGetMonitorInfoForWindow(h, out monitor))
-                        TaskbarGeometry.PositionWindow(this, h, monitor.rcWork, true);
-                    else
-                    {
-                        TaskbarGeometry.Snapshot s = TaskbarGeometry.Current;
-                        TaskbarGeometry.PositionWindow(this, h, s.WorkPx, true);
-                    }
-                    maxBtn.Content = MakeGlyph("\uE923");
-                    maxBtn.ToolTip = "还原";
-                    AutomationProperties.SetName(maxBtn, "还原面板");
-                    Ui.Log("expand -> " + Width + "x" + Height);
-                }
-                else
-                {
-                    expanded = false;
-                    edgeMargin = 16;
-                    rootBorder.Margin = new Thickness(16);
-                    rootBorder.CornerRadius = new CornerRadius(Ui.R.Lg);
-                    // 还原：恢复双层投影
-                    SetShadowHostEffect(true);
-                    IntPtr h = new WindowInteropHelper(this).Handle;
-                    if (hasNormalRectPx && h != IntPtr.Zero)
-                        TaskbarGeometry.PositionWindow(this, h, normalRectPx, true);
-                    else
-                    {
-                        Left = normalRect.X;
-                        Top = normalRect.Y;
-                        Width = normalRect.Width;
-                        Height = normalRect.Height;
-                    }
-                    maxBtn.Content = MakeGlyph("\uE922");
-                    maxBtn.ToolTip = "最大化";
-                    AutomationProperties.SetName(maxBtn, "最大化面板");
-                    Ui.Log("restore -> " + Left + "," + Top + " " + Width + "x" + Height);
-                }
-            }
-            catch { }
-        }
-
-        bool LoadLayout()
-        {
-            try
-            {
-                if (!File.Exists(layoutPath)) return false;
-                System.Web.Script.Serialization.JavaScriptSerializer ser = new System.Web.Script.Serialization.JavaScriptSerializer();
-                string layoutJson = JsonIO.Read(layoutPath);
-                if (string.IsNullOrEmpty(layoutJson)) return false;
-                Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(layoutJson);
-                double l = Convert.ToDouble(d["left"]);
-                double t = Convert.ToDouble(d["top"]);
-                double w = Convert.ToDouble(d["width"]);
-                double h = Convert.ToDouble(d["height"]);
-                if (w < MinWidth || h < MinHeight) return false;
-                Width = w;
-                Height = h;
-                Left = l;
-                Top = t;
-                object pl, pt, pw, ph;
-                if (d.TryGetValue("physicalLeft", out pl)
-                    && d.TryGetValue("physicalTop", out pt)
-                    && d.TryGetValue("physicalWidth", out pw)
-                    && d.TryGetValue("physicalHeight", out ph))
-                {
-                    savedLayoutPx = new Native.RECT
-                    {
-                        Left = Convert.ToInt32(pl),
-                        Top = Convert.ToInt32(pt),
-                        Right = Convert.ToInt32(pl) + Convert.ToInt32(pw),
-                        Bottom = Convert.ToInt32(pt) + Convert.ToInt32(ph)
-                    };
-                    hasSavedLayoutPx = savedLayoutPx.Right > savedLayoutPx.Left
-                        && savedLayoutPx.Bottom > savedLayoutPx.Top;
-                    if (hasSavedLayoutPx) savedLayoutPx = ClampPhysicalLayout(savedLayoutPx);
-                }
-                if (!hasSavedLayoutPx) ClampToScreen();
-                return true;
-            }
-            catch { return false; }
-        }
-
-        void SaveLayout()
-        {
-            try
-            {
-                Dictionary<string, object> d = new Dictionary<string, object>();
-                d["left"] = expanded ? normalRect.X : Left;
-                d["top"] = expanded ? normalRect.Y : Top;
-                d["width"] = expanded ? normalRect.Width : Width;
-                d["height"] = expanded ? normalRect.Height : Height;
-
-                Native.RECT physical = new Native.RECT();
-                bool physicalOk = false;
-                if (expanded && hasNormalRectPx)
-                {
-                    physical = normalRectPx;
-                    physicalOk = true;
-                }
-                else
-                {
-                    IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                    physicalOk = hwnd != IntPtr.Zero
-                        && Native.GetWindowRectPhysical(hwnd, out physical)
-                        && physical.Right > physical.Left && physical.Bottom > physical.Top;
-                }
-                if (physicalOk)
-                {
-                    d["physicalLeft"] = physical.Left;
-                    d["physicalTop"] = physical.Top;
-                    d["physicalWidth"] = physical.Right - physical.Left;
-                    d["physicalHeight"] = physical.Bottom - physical.Top;
-                    int dpi = 0;
-                    try
-                    {
-                        IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                        if (hwnd != IntPtr.Zero) dpi = Native.GetDpiForWindow(hwnd);
-                    }
-                    catch { }
-                    d["dpi"] = dpi > 0 ? dpi : 96;
-                    savedLayoutPx = physical;
-                    hasSavedLayoutPx = true;
-                }
-                System.Web.Script.Serialization.JavaScriptSerializer ser = new System.Web.Script.Serialization.JavaScriptSerializer();
-                JsonIO.WriteAtomic(layoutPath, ser.Serialize(d));
-
-                // 位置已落盘 → 以后不再自动定位（尊重用户的选择）。
-                // 用户拖动面板会走到这里，此后 GeometryRefined 回调不再重定位。
-                needPosition = false;
-            }
-            catch { }
-        }
-
-        void ClampToScreen()
-        {
-            WindowPos.EnsureVisible(this);
-        }
-
-        void ApplySavedPhysicalLayout()
-        {
-            try
-            {
-                if (!hasSavedLayoutPx) return;
-                savedLayoutPx = ClampPhysicalLayout(savedLayoutPx);
-                IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                TaskbarGeometry.PositionWindow(this, hwnd, savedLayoutPx, true);
-            }
-            catch { }
-        }
-
-        static Native.RECT ClampPhysicalLayout(Native.RECT rect)
-        {
-            try
-            {
-                Native.MONITORINFO info;
-                if (!Native.TryGetMonitorInfoForRect(rect, out info)) return rect;
-                Native.RECT wa = info.rcWork;
-                Rect fit = WindowPos.FitPhysical(new Rect(rect.Left, rect.Top,
-                    Math.Max(1, rect.Right - rect.Left), Math.Max(1, rect.Bottom - rect.Top)),
-                    new Rect(wa.Left, wa.Top, Math.Max(1, wa.Right - wa.Left), Math.Max(1, wa.Bottom - wa.Top)));
-                return new Native.RECT
-                {
-                    Left = (int)fit.Left, Top = (int)fit.Top, Right = (int)fit.Right, Bottom = (int)fit.Bottom
-                };
-            }
-            catch { return rect; }
-        }
-
-
-        async void Launch(AppItem a)
-        {
-            if (a == null || string.IsNullOrWhiteSpace(a.Path)) return;
-            Ui.Log("Launch: " + a.Name + " path=" + a.Path);
-            string launchKey = AppPaths.Normalize(a.Path);
-            long launchAt = Stopwatch.GetTimestamp();
-            if (pendingEntryLaunches.Contains(launchKey) || launchThrottle.IsBlocked(launchKey, launchAt))
-            { ShowLaunchNotice("已发送启动请求：" + (a.Name ?? "应用") + "，请稍候"); return; }
-            try
-            {
-                if (LaunchEntries.IsCustom(a))
-                {
-                    pendingEntryLaunches.Add(launchKey);
-                    using (var custom = await StartupManager.RunSta(delegate { return LaunchEntries.Prepare(a); }))
-                    {
-                        if (panelClosed) return;
-                        Process.Start(custom.Info); launchThrottle.MarkSent(launchKey, Stopwatch.GetTimestamp()); RecordAppUsage(a.Path); HidePanel(); return;
-                    }
-                }
-
-                // ---- 商店应用：走 explorer.exe shell:AppsFolder\<AUMID> ----
-                //
-                // 为什么不能直接 Process.Start(shell:AppsFolder\xxx)：
-                // UseShellExecute=true 对 shell: 协议的处理不稳定
-                // （实测直接启动有时静默失败），而 explorer.exe 明确支持
-                // 用 shell 命名空间路径打开应用。
-                //
-                // 判断依据用 Aumid 字段（去重时已填好），而不是解析 Path 字符串 ——
-                // 更可靠，也不依赖路径格式。
-                if (AppPaths.IsShellPath(a.Path))
-                {
-                    string aumid = string.IsNullOrEmpty(a.Aumid)
-                        ? AppPaths.ExtractAumid(a.Path)
-                        : a.Aumid;
-
-                    if (string.IsNullOrEmpty(aumid))
-                    {
-                        MessageBox.Show("这个商店应用缺少 AppUserModelID，无法启动。\r\n" + a.Path,
-                            AppBrand.Text("四叶草面板"));
-                        return;
-                    }
-
-                    ProcessStartInfo spsi = new ProcessStartInfo("explorer.exe");
-                    spsi.Arguments = AppPaths.ShellAppsPrefix + aumid;
-                    spsi.UseShellExecute = true;
-                    Process.Start(spsi);
-
-                    launchThrottle.MarkSent(launchKey, Stopwatch.GetTimestamp());
-                    RecordAppUsage(a.Path);
-                    HidePanel();
-                    return;
-                }
-
-                ProcessStartInfo psi = new ProcessStartInfo(a.Path);
-                psi.UseShellExecute = true;
-                Process.Start(psi);
-                launchThrottle.MarkSent(launchKey, Stopwatch.GetTimestamp());
-                RecordAppUsage(a.Path);
-                HidePanel();
-            }
-            catch (Exception ex)
-            {
-                Ui.Log("Launch error: " + ex.Message);
-                MessageBox.Show("无法启动 " + a.Name + "\r\n" + ex.Message, AppBrand.Text("四叶草面板"));
-            }
-            finally { pendingEntryLaunches.Remove(launchKey); }
-        }
-
-        void ShowLaunchNotice(string message)
-        {
-            try
-            {
-                UndoBar bar = EnsureGeneralUndoBar();
-                if (bar != null) bar.Show(message, null, 1500);
-            }
-            catch { }
-        }
-
-
-        /// <summary>
-        /// 所有应用启动入口共用的记录路径。除写 usage.json 外，还会清除
-        /// 「最近常用」的移除标记，让用户下一次真实启动后自然看到它回来。
-        /// </summary>
-        void RecordAppUsage(string appPath)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(appPath)) return;
-                if (usage != null) usage.Record(appPath);
-
-                AppItem app = FindAppByPath(appPath);
-                if (app != null && usage != null)
-                {
-                    app.Usage = usage.GetCount(app.Path);
-                    app.LastUsed = usage.GetLast(app.Path);
-                    foreach (string alias in app.AliasPaths) { app.Usage += usage.GetCount(alias); app.LastUsed = Math.Max(app.LastUsed, usage.GetLast(alias)); }
-                }
-
-                bool settingsChanged = false;
-                if (settings != null) lock (settings)
-                { if (settings.CommonDismissed != null) settingsChanged = settings.CommonDismissed.Remove(appPath); }
-                if (settingsChanged) settings.Save();
-
-                unchecked { usageRevision++; }
-                renderedSig = "";
-            }
-            catch (Exception ex) { Ui.LogError(ex, "记录应用启动"); }
-        }
     }
 }

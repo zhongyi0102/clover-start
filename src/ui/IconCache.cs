@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -13,8 +14,7 @@ namespace Clover
     /// <summary>
     /// 应用图标缓存：
     /// 1) 进程内字典（同一路径只取一次）；
-    /// 2) 磁盘缓存 config\iconcache\&lt;hash&gt;.png，key = 路径 + 文件修改时间 + 大小，
-    ///    所以程序升级/换图标后会自动失效重取；
+    /// 2) 磁盘缓存 config\iconcache\&lt;hash&gt;.png，键包含文件和快捷方式图标来源的修改时间与大小；
     /// 3) 启动时清理：太久没用（90 天）或数量过多（&gt;800）时删掉最旧的一批，
     ///    避免卸载过的软件把缓存目录撑大。
     /// 取不到的图标返回 null，由调用方显示首字占位，不抛异常。
@@ -35,6 +35,9 @@ namespace Clover
 
         [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
+
+        [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern uint ExtractIconEx(string file, int index, out IntPtr large, IntPtr small, uint count);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool DestroyIcon(IntPtr hIcon);
@@ -82,7 +85,7 @@ namespace Clover
         const int MaxCacheFiles = 800;
         const int MaxAgeDays = 90;
 
-        internal const int MemoryCacheCapacity = 96;
+        internal const int MemoryCacheCapacity = 128;
         static readonly object gate = new object();
         static readonly BoundedLruCache<string, ImageSource> memory =
             new BoundedLruCache<string, ImageSource>(MemoryCacheCapacity,
@@ -119,7 +122,9 @@ namespace Clover
         {
             if (string.IsNullOrEmpty(path)) return null;
 
-            string key = BuildKey(path);
+            string prefix, target, iconFile;
+            int iconIndex;
+            string key = BuildKey(path, out prefix, out target, out iconFile, out iconIndex);
             if (key == null) return null;
 
             lock (gate)
@@ -131,7 +136,7 @@ namespace Clover
             ImageSource result = LoadFromDisk(key);
             if (result == null)
             {
-                result = Extract(path);
+                result = Extract(path, target, iconFile, iconIndex);
                 if (result != null) SaveToDisk(key, result);
             }
 
@@ -143,7 +148,7 @@ namespace Clover
                 foreach (string k in memory.KeysSnapshot())
                 {
                     if (k == key) continue;
-                    if (k.StartsWith(PathKeyPrefix(path), StringComparison.OrdinalIgnoreCase))
+                    if (prefix != null && k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     {
                         if (stale == null) stale = new List<string>();
                         stale.Add(k);
@@ -155,18 +160,14 @@ namespace Clover
         }
 
         /// <summary>
-        /// 文件库的关联图标：仅查询扩展名与文件属性，不读取真实文件、
-        /// 不调用文档预览或缩略图处理器，避免云文件被下载。
+        /// 系统文件夹图标。使用模拟目录属性，不触碰实际目录。
         /// </summary>
-        internal static ImageSource GetFileType(string extension, bool folder)
+        internal static ImageSource GetFolderIcon()
         {
             SHFILEINFO info = new SHFILEINFO();
             try
             {
-                string ext = (extension ?? "").Trim().ToLowerInvariant();
-                if (ext.Length > 32 || ext.IndexOfAny(new char[] { '\\', '/', ':', '\0' }) >= 0) return null;
-                if (ext.Length > 0 && ext[0] != '.') ext = "." + ext;
-                SHGetFileInfo(folder ? "folder" : "file" + ext, folder ? 0x10u : 0x80u,
+                SHGetFileInfo("folder", 0x10u,
                     ref info, (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHFILEINFO)),
                     SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
                 if (info.hIcon == IntPtr.Zero) return null;
@@ -184,41 +185,60 @@ namespace Clover
             get { lock (gate) return memory.Count; }
         }
 
-        /// <summary>
-        /// key = 版本号 + 路径前缀 + 修改时间 + 大小；文件不存在时返回 null（不缓存）。
-        ///
-        /// **版本号在键的最前面**：改了取图标方式后旧缓存文件名全部对不上，
-        /// 自然失效（不会出现"代码对了但界面还是旧箭头图标"）。
-        /// </summary>
-        static string BuildKey(string path)
-        {
-            try
-            {
-                // ---- 商店应用：路径不是文件，用 AUMID 当键的一部分 ----
-                //
-                // shell:AppsFolder\... 不对应任何文件，File.Exists 永远 false。
-                // 用 AppUserModelID 作稳定标识（同一应用不会因重装变 key）。
-                if (AppPaths.IsShellPath(path))
-                {
-                    string aumid = AppPaths.ExtractAumid(path);
-                    if (string.IsNullOrEmpty(aumid)) return null;
-                    return ExtractVersion + "-shell-" + Hash(aumid.ToLowerInvariant());
-                }
+        // 快捷方式单独换版：跳过旧的代理图标缓存，保留普通文件与 Windows 应用的缓存。
+        const string ExtractVersion = "v2", ShortcutExtractVersion = "v3";
 
-                if (!File.Exists(path)) return null;
-                FileInfo fi = new FileInfo(path);
-                return ExtractVersion + "-" + PathKeyPrefix(path)
-                     + fi.LastWriteTimeUtc.Ticks.ToString("x") + "_" + fi.Length.ToString("x");
-            }
-            catch
+        static string BuildKey(string path, out string prefix, out string target, out string iconFile, out int iconIndex)
+        {
+            prefix = target = iconFile = null;
+            iconIndex = 0;
+            if (AppPaths.IsShellPath(path))
             {
-                return null;
+                string aumid = AppPaths.ExtractAumid(path);
+                return string.IsNullOrEmpty(aumid) ? null : ExtractVersion + "-shell-" + Hash(aumid.ToLowerInvariant());
             }
+
+            string stamp = FileStamp(path);
+            if (stamp == null) return null;
+            bool shortcut = path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+            prefix = (shortcut ? ShortcutExtractVersion : ExtractVersion) + "-" + Hash(path.ToLowerInvariant()) + "-";
+            if (!shortcut) return prefix + stamp;
+
+            var link = ShortcutResolver.Read(path);
+            if (link == null) return prefix + stamp;
+            string targetStamp = FileStamp(link.Target);
+            if (targetStamp != null) target = link.Target;
+            string icon = ReadIconPath(link.IconLocation, out iconIndex);
+            string iconStamp = FileStamp(icon);
+            if (iconStamp != null) iconFile = icon;
+
+            // 程序或图标文件更新时，快捷方式本身可以完全没有变化。
+            return prefix + stamp + "-" + Hash((target ?? "").ToLowerInvariant() + "\0" + targetStamp + "\0"
+                + (iconFile ?? "").ToLowerInvariant() + "\0" + iconStamp + "\0" + iconIndex.ToString(CultureInfo.InvariantCulture));
         }
 
-        static string PathKeyPrefix(string path)
+        static string FileStamp(string path)
         {
-            return Hash(path.ToLowerInvariant()) + "-";
+            if (string.IsNullOrEmpty(path)) return null;
+            try
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? file.LastWriteTimeUtc.Ticks.ToString("x") + "_" + file.Length.ToString("x") : null;
+            }
+            catch { return null; }
+        }
+
+        static string ReadIconPath(string location, out int index)
+        {
+            index = 0;
+            if (string.IsNullOrWhiteSpace(location)) return null;
+            string path = location.Trim();
+            int comma = path.LastIndexOf(',');
+            if (comma >= 0 && int.TryParse(path.Substring(comma + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out index))
+                path = path.Substring(0, comma);
+            path = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+            // 直接读取本地资源；其他形式留给 Windows Shell 的快捷方式处理。
+            return path.Length > 3 && char.IsLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/') ? path : null;
         }
 
         static string Hash(string text)
@@ -295,78 +315,48 @@ namespace Clover
             }
         }
 
-        /// <summary>
-        /// 图标提取算法的版本号。
-        ///
-        /// **改了取图标的方式就必须递增这个值** —— 它会进缓存键，
-        /// 让所有旧缓存（比如带快捷方式箭头的）自动失效。
-        ///
-        /// 历史：
-        ///   v1 → 直接对路径调 SHGetFileInfo（.lnk 会带上系统合成的箭头）
-        ///   v2 → .lnk 先解析目标 exe，取目标图标（去掉箭头）
-        /// </summary>
-        const string ExtractVersion = "v2";
-
-        static ImageSource Extract(string path)
+        static ImageSource Extract(string path, string target, string iconFile, int iconIndex)
         {
             try
             {
-                // ---- 商店应用：走 IShellItemImageFactory ----
-                //
-                // shell:AppsFolder\... 是 Shell 命名空间路径，
-                // SHGetFileInfo 对它返回 0 句柄（取不到图标），
-                // 必须用 IShellItemImageFactory.GetImage。
-                if (AppPaths.IsShellPath(path))
-                {
-                    ImageSource shellIcon = ExtractShellIcon(path);
-                    if (shellIcon != null) return shellIcon;
-                    // 取不到就返回 null，由界面显示首字占位（不抛异常）
-                    return null;
-                }
-
-                // ---- 快捷方式去箭头 ----
-                //
-                // 箭头不是我们画的，是 Windows 的图标合成机制：
-                // SHGetFileInfo 对 .lnk 返回的是"目标图标 + 左下角箭头覆盖层"。
-                // 实测 Excel.lnk 与其目标 EXCEL.EXE 的图标在左下象限有 164/256
-                // 像素不同，差异全部集中在箭头位置。
-                //
-                // 解决办法：对 .lnk 先解析出目标路径，取**目标 exe 的图标**。
-                // 目标取不到时回退到 lnk 自身（宁可带箭头，也不要没图标）。
-                string iconSource = path;
-                if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
-                {
-                    string target = ShortcutResolver.Resolve(path);
-                    if (!string.IsNullOrEmpty(target) && File.Exists(target))
-                        iconSource = target;
-                }
-
-                SHFILEINFO fi = new SHFILEINFO();
-                SHGetFileInfo(iconSource, 0, ref fi, (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICON | SHGFI_LARGEICON);
-
-                // 目标是 exe 但取不到图标（比如 lnk 指向文档）→ 回退到 lnk 自身
-                if (fi.hIcon == IntPtr.Zero && !string.Equals(iconSource, path, StringComparison.OrdinalIgnoreCase))
-                {
-                    SHGetFileInfo(path, 0, ref fi, (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICON | SHGFI_LARGEICON);
-                }
-
-                if (fi.hIcon == IntPtr.Zero) return null;
-                try
-                {
-                    ImageSource src = Imaging.CreateBitmapSourceFromHIcon(fi.hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                    src.Freeze();
-                    return src;
-                }
-                finally
-                {
-                    DestroyIcon(fi.hIcon);
-                }
+                if (AppPaths.IsShellPath(path)) return ExtractShellIcon(path);
+                // 代理 exe 可能只有通用图标。按快捷方式的指定资源取图，也不会带上叠加箭头。
+                return ExtractResource(iconFile, iconIndex) ?? ExtractFileIcon(target) ?? ExtractFileIcon(path);
             }
             catch (Exception ex)
             {
                 ErrorLog.Warn("提取图标失败: " + path + " -> " + ex.Message);
                 return null;
             }
+        }
+
+        static ImageSource ExtractResource(string path, int index)
+        {
+            if (path == null) return null;
+            IntPtr icon = IntPtr.Zero;
+            try { return ExtractIconEx(path, index, out icon, IntPtr.Zero, 1) == 1 ? FromIcon(icon) : null; }
+            catch { return null; }
+            finally { if (icon != IntPtr.Zero) DestroyIcon(icon); }
+        }
+
+        static ImageSource ExtractFileIcon(string path)
+        {
+            if (path == null) return null;
+            SHFILEINFO info = new SHFILEINFO();
+            try
+            {
+                SHGetFileInfo(path, 0, ref info, (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICON | SHGFI_LARGEICON);
+                return FromIcon(info.hIcon);
+            }
+            finally { if (info.hIcon != IntPtr.Zero) DestroyIcon(info.hIcon); }
+        }
+
+        static ImageSource FromIcon(IntPtr icon)
+        {
+            if (icon == IntPtr.Zero) return null;
+            ImageSource image = Imaging.CreateBitmapSourceFromHIcon(icon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            image.Freeze();
+            return image;
         }
 
         /// <summary>

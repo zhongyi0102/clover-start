@@ -66,14 +66,16 @@ namespace Clover
 
         /// <summary>存放根目录（设置里可改）。</summary>
         public string Root = "";
+        internal string VolumeId = "";
 
         string configPath;
         string baseDirectory;
+        bool registeredRoot;
         internal bool WriteSuspended;
         public bool IsReadOnly { get { return WriteSuspended || (!string.IsNullOrEmpty(baseDirectory) && DeskMigrationJournal.IsPending(baseDirectory)); } }
         public VirtualDesks Snapshot()
         {
-            VirtualDesks copy = new VirtualDesks(baseDirectory) { Root = Root };
+            VirtualDesks copy = new VirtualDesks(baseDirectory) { Root = Root, VolumeId = VolumeId, registeredRoot = registeredRoot };
             foreach (KeyValuePair<string, Desk> pair in Desks)
             {
                 Desk desk = new Desk { Name = pair.Value.Name };
@@ -128,6 +130,8 @@ namespace Clover
 
         public void Load()
         {
+            Root = VolumeId = "";
+            registeredRoot = false;
             Desks = new Dictionary<string, Desk>(StringComparer.OrdinalIgnoreCase);
             try
             {
@@ -143,7 +147,12 @@ namespace Clover
 
                 object rv;
                 if (d.TryGetValue("root", out rv) && rv != null)
+                {
                     Root = Convert.ToString(rv);
+                    registeredRoot = !string.IsNullOrWhiteSpace(Root);
+                }
+                if (d.TryGetValue("volumeId", out rv) && rv != null)
+                    VolumeId = Convert.ToString(rv);
 
                 object dv;
                 if (!d.TryGetValue("desks", out dv) || dv == null) return;
@@ -278,6 +287,7 @@ namespace Clover
 
                 Dictionary<string, object> root = new Dictionary<string, object>();
                 root["root"] = Root ?? "";
+                if (!string.IsNullOrEmpty(VolumeId)) root["volumeId"] = VolumeId;
 
                 Dictionary<string, object> dm = new Dictionary<string, object>();
                 foreach (KeyValuePair<string, Desk> kv in Desks)
@@ -304,7 +314,10 @@ namespace Clover
 
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 ser.MaxJsonLength = int.MaxValue;
-                return (strict ? JsonIO.WriteAtomicStrict(configPath, ser.Serialize(root)) : JsonIO.WriteAtomic(configPath, ser.Serialize(root))).Success;
+                string content = ser.Serialize(root);
+                bool saved = (strict ? JsonIO.WriteAtomicStrict(configPath, content) : JsonIO.WriteAtomic(configPath, content)).Success;
+                if (saved) registeredRoot = !string.IsNullOrWhiteSpace(Root);
+                return saved;
             }
             catch (Exception ex)
             {
@@ -320,7 +333,32 @@ namespace Clover
         ///
         /// 返回 null 表示名字非法或目录建不出来。
         /// </summary>
+        internal string StorageProblem(string name)
+        {
+            return DeskStorage.Problem(Root, VolumeId) ?? DeskStorage.Problem(FolderOf(name), VolumeId);
+        }
+
+        internal string Relink(string newRoot, string name, string expectedVolume)
+        {
+            if (IsReadOnly) return "收纳目录正在迁移或待核对。";
+            if (!IsSafeName(name)) return "收纳名称无效。";
+            expectedVolume = expectedVolume ?? VolumeId;
+            string problem = DeskStorage.Problem(newRoot, expectedVolume)
+                ?? DeskStorage.Problem(Path.Combine(newRoot, name), expectedVolume);
+            if (problem != null) return problem + "。请选择包含「" + name + "」的原收纳根目录。";
+            string previous = Root, previousVolume = VolumeId;
+            Root = newRoot;
+            VolumeId = DeskStorage.Volume(newRoot);
+            if (SaveChecked(true)) return null;
+            Root = previous;
+            VolumeId = previousVolume;
+            return "目录关联未能保存，仍保留原位置。";
+        }
+
         public Desk EnsureDesk(string name)
+        { return EnsureDesk(name, false); }
+
+        internal Desk EnsureDesk(string name, bool newLocation)
         {
             try
             {
@@ -334,17 +372,26 @@ namespace Clover
                 }
 
                 Desk desk;
-                if (!Desks.TryGetValue(name, out desk) || desk == null)
-                {
-                    desk = new Desk();
-                    desk.Name = name;
-                    Desks[name] = desk;
-                }
-
+                bool registered = Desks.TryGetValue(name, out desk) && desk != null;
                 string dir = FolderOf(name);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-
+                // A previously used path can be offline or have been reassigned to a different drive.
+                // Recreating an empty folder there would conceal the loss of access and accept new moves.
+                if (DeskStorage.Problem(Root, VolumeId) != null)
+                {
+                    if (registeredRoot || Desks.Count != 0 || !string.IsNullOrEmpty(VolumeId) || Directory.Exists(Root)
+                        || !Path.IsPathRooted(Root) || FileOps.CheckPathSafety(Root) != FileOps.PathSafety.Safe) return null;
+                    Directory.CreateDirectory(Root);
+                    if (DeskStorage.Problem(Root) != null) return null;
+                }
+                if (!Directory.Exists(dir))
+                {
+                    if ((registered && !newLocation) || FileOps.CheckPathSafety(dir) != FileOps.PathSafety.Safe) return null;
+                    DeskStorage.RequireDirectory(Root, VolumeId);
+                    VerifiedFileMove.CreateNewDirectory(dir);
+                }
+                if (StorageProblem(name) != null) return null;
+                if (!registered) Desks[name] = desk = new Desk { Name = name };
+                if (string.IsNullOrEmpty(VolumeId)) VolumeId = DeskStorage.Volume(Root);
                 return desk;
             }
             catch (Exception ex)
@@ -387,16 +434,11 @@ namespace Clover
                 string oldDir = FolderOf(oldName);
                 string newDir = FolderOf(newName);
 
-                // 文件夹存在就一起改名（不存在则只改记录）。
+                string problem = StorageProblem(oldName);
+                if (problem != null) return problem + "。请先重新连接收纳位置。";
                 // 使用核对式移动：目标完整发布后才删除源；失败保留旧目录与记录。
-                if (!string.IsNullOrEmpty(oldDir) && Directory.Exists(oldDir))
-                {
-                    if (!string.IsNullOrEmpty(newDir) && Directory.Exists(newDir))
-                        return "目标文件夹已存在，无法改名。";
-
-                    VerifiedFileMove.Result moved = VerifiedFileMove.Move(oldDir, newDir);
-                    if (!moved.Ok) return "文件夹改名失败：" + moved.Message;
-                }
+                VerifiedFileMove.Result moved = VerifiedFileMove.Move(oldDir, newDir, () => StorageProblem(oldName));
+                if (!moved.Ok) return "文件夹改名失败：" + moved.Message;
 
                 Desks.Remove(oldName);
                 desk.Name = newName;

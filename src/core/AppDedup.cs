@@ -1,39 +1,37 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.RegularExpressions;
 
 namespace Clover
 {
+    sealed class MergedAppSource
+    {
+        internal readonly string Path, Name, Source, Reason;
+        internal MergedAppSource(string path, string name, string source, string reason)
+        { Path = path; Name = name; Source = source; Reason = reason; }
+    }
+
     /// <summary>
     /// 去重：把「开始菜单 / 注册表 / 商店」三个来源的条目合并成一份不重复的应用列表。
     ///
-    /// **核心原则：按稳定标识匹配，不靠显示名。**
-    ///
-    /// 匹配优先级（从高到低）：
-    ///   1. **归一化路径**（exe 路径 / Shell 路径）—— 最可靠
-    ///      同一路径必然同一程序（去引号、展开、小写）
-    ///   2. **AUMID**（商店应用）—— 唯一标识
-    ///   3. **归一化名称 + 发布者** —— 只在拿不到路径时兜底
-    ///      为什么不只用名称：同名不同程序很常见
-    ///      （`QQ` 和 `QQ` 安装版/商店版、`Ditto` 与某软件的 `Ditto` 组件）
-    ///
-    /// **跨来源合并规则**（用户明确要求）：
-    ///   · 商店应用之间、商店与 exe 应用之间**不跨来源合并**
-    ///     （同名的商店版和安装版是两个不同的软件，各留一条）
-    ///   · 开始菜单 / 注册表 / 便携 之间**合并**（它们描述的是同一个安装）
-    ///
-    /// 合并时保留哪个：
-    ///   · 启动路径：优先"能启动的"；同级时优先开始菜单（它带快捷方式，用户认这个）
-    ///   · 名称：优先开始菜单（更接近用户看到的）
-    ///   · 版本/发布者/安装日期/安装目录：从注册表补（开始菜单没有这些信息）
-    ///
-    /// **确定性**：同样的输入每次得到同样的结果。
-    ///   · 不依赖 Dictionary 枚举顺序（用有序列表 + 稳定排序）
-    ///   · 最终按 名称拼音键 + 路径 排序
+    /// 自动入口按完整启动动作匹配，保留原始快捷方式和来源说明。
+    /// 安装登记属于元数据，只有能核对到相同程序或安装时才并入。
+    /// Windows 包独立于桌面版；普通 Shell 入口用应用标识或动作归并。
     /// </summary>
     static class AppDedup
     {
+        internal const string SameAction = "启动目标和选项相同";
+        internal const string SameShellAction = "Windows 标识或启动动作相同";
+        internal const string SameExecutable = "安装登记与启动入口指向同一程序";
+        internal const string ProxyEntry = "快捷方式经代理启动，图标和名称对应此安装";
+        internal const string ArchitectureEntry = "同一安装的不同位数程序，采用开始菜单入口";
+        internal const string SettingsEntry = "开始菜单打开设置，安装登记指向输入法引擎";
+        internal const string LauncherEntry = "同一安装的启动器，采用开始菜单入口";
+
         /// <summary>去重统计。</summary>
         public class Stats
         {
@@ -47,8 +45,6 @@ namespace Clover
             public int LnkFailed;             // 解析失败的 lnk 数
 
             public int MergedByPath;          // 因（真实）路径相同被合并
-            public int MergedByNamePublisher; // 因名称+发布者被合并
-            public int MergedByNameOnly;      // 因名称相同被合并（双方无发布者）
             public int KeptStoreSeparate;     // 商店应用保持独立
             public int SkippedStoreDuplicate; // 非真商店 AppsFolder 条目，Catalog 已有对应条目
             public int SkippedSameSourceDuplicate; // 开始菜单内同目标的非主快捷方式被丢弃
@@ -69,9 +65,7 @@ namespace Clover
                      + " + 注册表可启动 " + RegistryCount + "（总 " + RegistryTotal + "）"
                      + " + 商店 " + StoreCount
                      + " → 最终 " + FinalCount
-                     + "\n      路径合并 " + MergedByPath
-                     + " | 名称+发布者合并 " + MergedByNamePublisher
-                     + " | 名称兜底合并 " + MergedByNameOnly
+                     + "\n      程序或安装归并 " + MergedByPath
                      + " | 商店独立 " + KeptStoreSeparate
                      + " | 非商店AppsFolder重复 " + SkippedStoreDuplicate
                      + " | 同源重复快捷方式 " + SkippedSameSourceDuplicate
@@ -104,19 +98,6 @@ namespace Clover
             }
         }
 
-        /// <summary>合并时的来源优先级（数字小的优先）。</summary>
-        static int SourceRank(string source)
-        {
-            switch (source)
-            {
-                case AppPaths.SourceStartMenu: return 0;   // 快捷方式，用户认这个
-                case AppPaths.SourcePortable: return 1;
-                case AppPaths.SourceRegistry: return 2;    // 注册表信息多但没有快捷方式
-                case AppPaths.SourceStore: return 3;       // 商店独立，不参与跨来源合并
-                default: return 9;
-            }
-        }
-
         /// <summary>
         /// 合并三个来源。返回去重后的列表（已排序）。
         /// </summary>
@@ -127,16 +108,17 @@ namespace Clover
             List<AppItem> startMenu,
             List<RegistryScanner.Entry> registry,
             List<StoreAppScanner.Entry> store,
-            Stats stats)
+            Stats stats,
+            HashSet<string> registeredTargets = null,
+            Func<string, bool> isHidden = null)
         {
             if (stats == null) stats = new Stats();
 
             List<AppItem> result = new List<AppItem>();
+            var superseded = new HashSet<AppItem>();
 
             // 路径索引：归一化路径 → 结果列表里的下标
             Dictionary<string, int> byPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            // 名称+发布者索引：归一化名称|归一化发布者 → 下标
-            Dictionary<string, int> byNamePublisher = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             // 名称索引：归一化名称 → 下标列表（一个名称可能对应多个不同程序）
             Dictionary<string, List<int>> byName = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
 
@@ -187,6 +169,7 @@ namespace Clover
                             continue;
                         }
                         stats.StartMenuCount++;
+                        if (a.Source == AppPaths.SourceStartupFolder) continue;
 
                         // 开始菜单来源的标记（老数据可能没有 Source）
                         if (string.IsNullOrEmpty(a.Source))
@@ -198,7 +181,7 @@ namespace Clover
 
                         int idx = result.Count;
                         result.Add(a);
-                        Index(byPath, byNamePublisher, byName, a, idx, stats);
+                        Index(byPath, byName, a, idx, stats);
                     }
                     catch (Exception ex)
                     {
@@ -210,6 +193,9 @@ namespace Clover
             // ---------- 2. 注册表：合并进已有条目，或新增 ----------
             if (registry != null)
             {
+                if (registeredTargets == null) registeredTargets = RegistrationTargets(registry);
+                var shortcuts = result.Where(a => IsShortcut(a) && a.Launchable)
+                    .Select(a => new { App = a, Target = LaunchEntries.Target(a) }).ToArray();
                 foreach (RegistryScanner.Entry r in registry)
                 {
                     try
@@ -233,80 +219,45 @@ namespace Clover
                         // 注册表给的就是真实 exe 路径，直接归一化
                         string normPath = AppPaths.Normalize(r.LaunchPath);
 
-                        // ---- 匹配 1：真实路径相同 → 合并 ----
                         int hit;
-                        if (!string.IsNullOrEmpty(normPath) && byPath.TryGetValue(normPath, out hit))
+                        var installation = shortcuts.Select(a => new { a.App, Reason = RegistrationReason(a.App, r, registeredTargets, a.Target) })
+                            .Where(x => x.Reason != null).ToList();
+                        bool foundPath = byPath.TryGetValue(normPath, out hit);
+                        if (installation.Count != 0 && (!foundPath || result[hit].Source == AppPaths.SourcePortable || IsShortcut(result[hit])))
                         {
-                            MergeInto(result[hit], r, stats, "路径");
-                            AddAlias(result[hit], r.LaunchPath);
-                            stats.MergedByPath++;
-                            continue;
-                        }
-
-                        // Installation inventory is metadata, not proof of a second
-                        // user entry. A verified Start Menu target wins with ALL of its
-                        // launch properties intact. Never absorb an explicit entry.
-                        List<AppItem> installation = result.FindAll(a => a.Source == AppPaths.SourceStartMenu
-                            && a.Path != null && a.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
-                            && MatchesRegistration(a, r));
-                        if (installation.Count > 0)
-                        {
-                            foreach (AppItem existing in installation) MergeInto(existing, r, stats, "同安装补充信息");
-                            AddAlias(installation[0], r.LaunchPath);
-                            stats.MergedByPath++;
-                            continue;
-                        }
-
-                        // ---- 匹配 2：名称 + 发布者相同 → 合并 ----
-                        string key = NameKey(r.DisplayName, r.Publisher);
-                        if (key != null && byNamePublisher.TryGetValue(key, out hit)
-                            && string.IsNullOrEmpty(ShortcutResolver.ResolveDedupKey(result[hit].Path)))
-                        {
-                            MergeInto(result[hit], r, stats, "名称+发布者");
-                            stats.MergedByNamePublisher++;
-                            continue;
-                        }
-
-                        // ---- 匹配 3：名称兜底（条件严格，宁可少合并）----
-                        //
-                        // 用户要求："名称相同不等于应用相同，宁可少合并，不要误删。"
-                        //
-                        // 只有**同时**满足下面全部条件才合并：
-                        //   ① 注册表条目没有 Publisher
-                        //   ② 候选条目也没有 Publisher
-                        //   ③ 归一化名称完全相同
-                        //   ④ 候选来源不是商店（商店按设计独立）
-                        //   ⑤ 两条的 exe 文件名相同（进一步佐证是同一程序）
-                        //
-                        // 第 ⑤ 条是关键：`Clash V-Ninja` 的开始菜单版指向
-                        // clash-ninja.exe，注册表版也指向 clash-ninja.exe → 合并；
-                        // 完整目标不同必须独立；名称只能在缺少目标时兜底。
-                        if (string.IsNullOrWhiteSpace(r.Publisher))
-                        {
-                            List<int> sameName;
-                            if (byName.TryGetValue(NameMatch.Normalize(r.DisplayName), out sameName))
+                            installation.Sort((left, right) =>
                             {
-                                bool merged = false;
-                                foreach (int si in sameName)
-                                {
-                                    AppItem cand = result[si];
-                                    if (cand == null) continue;
-
-                                    // ① ② 双方都无发布者
-                                    if (!string.IsNullOrWhiteSpace(cand.Publisher)) continue;
-                                    // ④ 商店独立
-                                    if (cand.Source == AppPaths.SourceStore) continue;
-                                    if (!string.IsNullOrEmpty(ShortcutResolver.ResolveDedupKey(cand.Path))) continue;
-                                    // ⑤ exe 文件名相同
-                                    if (!SameExeName(cand.Path, r.LaunchPath)) continue;
-
-                                    MergeInto(cand, r, stats, "名称+同exe名");
-                                    stats.MergedByNameOnly++;
-                                    merged = true;
-                                    break;
-                                }
-                                if (merged) continue;
+                                int exact = (right.Reason == SameExecutable).CompareTo(left.Reason == SameExecutable);
+                                if (exact != 0) return exact;
+                                int defaultAction = (ShortcutResolver.ResolveDedupKey(right.App.Path) == normPath)
+                                    .CompareTo(ShortcutResolver.ResolveDedupKey(left.App.Path) == normPath);
+                                return defaultAction != 0 ? defaultAction : CompareShortcuts(left.App, right.App, r.LaunchPath);
+                            });
+                            foreach (var existing in installation)
+                            {
+                                NoteInstallationTarget(existing.App, r);
+                                MergeInto(existing.App, r, stats, existing.Reason);
                             }
+                            var primary = installation[0];
+                            RecordMerge(primary.App, r.LaunchPath, r.DisplayName, AppPaths.SourceRegistry, primary.Reason);
+                            // A portable scan can find the same EXE as installation inventory.
+                            // Neither record supplies an additional user selected action.
+                            if (foundPath && result[hit].Source == AppPaths.SourcePortable)
+                            {
+                                RecordMerge(primary.App, result[hit].Path, result[hit].Name, AppPaths.SourcePortable, primary.Reason);
+                                superseded.Add(result[hit]);
+                                byPath[normPath] = result.IndexOf(primary.App);
+                            }
+                            else if (!foundPath) byPath[normPath] = result.IndexOf(primary.App);
+                            stats.MergedByPath++;
+                            continue;
+                        }
+                        if (foundPath && !LaunchEntries.IsCustom(result[hit]))
+                        {
+                            MergeInto(result[hit], r, stats, SameExecutable);
+                            RecordMerge(result[hit], r.LaunchPath, r.DisplayName, AppPaths.SourceRegistry, SameExecutable);
+                            stats.MergedByPath++;
+                            continue;
                         }
 
                         // ---- 新增 ----
@@ -322,7 +273,7 @@ namespace Clover
 
                         int ni = result.Count;
                         result.Add(item);
-                        Index(byPath, byNamePublisher, byName, item, ni, stats);
+                        Index(byPath, byName, item, ni, stats);
                     }
                     catch (Exception ex)
                     {
@@ -345,6 +296,7 @@ namespace Clover
             //    → 匹配不上才收录，Source = AppsFolder（界面**不加** ·商店 后缀）
             if (store != null)
             {
+                var shortcutIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (StoreAppScanner.Entry s in store)
                 {
                     try
@@ -384,7 +336,33 @@ namespace Clover
 
                         // ---- B. 非真商店：先查是否已有对应条目 ----
                         stats.StoreCount++;
-                        if (HasExistingEntry(result, byName, s.DisplayName))
+                        int shellIndex;
+                        if (byPath.TryGetValue(AppPaths.Normalize(s.LaunchPath), out shellIndex))
+                        {
+                            stats.SkippedStoreDuplicate++;
+                            continue;
+                        }
+                        var sameEntry = FindLegacyShellAlias(result.Where(a => !superseded.Contains(a)), s, shortcutIds);
+                        // A user may have hidden the English shortcut while leaving the
+                        // localized Shell entry visible. Preserve both paths' choices.
+                        bool shellHidden = isHidden != null && isHidden(s.LaunchPath);
+                        if (sameEntry != null && (isHidden == null || isHidden(sameEntry.Path) == shellHidden
+                            || SameValue(sameEntry.Name, s.DisplayName) || sameEntry.AliasNames.Exists(name => SameValue(name, s.DisplayName))))
+                        {
+                            if (!LocalExecutable(s.TargetPath ?? "") && string.IsNullOrEmpty(LaunchEntries.Target(sameEntry)))
+                                sameEntry.Aumid = s.Aumid;
+                            RecordMerge(sameEntry, s.LaunchPath, s.DisplayName, AppPaths.SourceAppsFolder, SameShellAction);
+                            stats.SkippedStoreDuplicate++;
+                            continue;
+                        }
+                        // Older caches have no target evidence. Retain their exact-name fallback
+                        // without treating the name as a proven alias for user settings.
+                        List<int> candidates;
+                        if (sameEntry == null && !s.HasActionEvidence && byName.TryGetValue(NameMatch.Normalize(s.DisplayName), out candidates)
+                            && candidates.Count(i => !superseded.Contains(result[i]) && !result[i].ExcludedEntry && !AppPaths.IsShellPath(result[i].Path)
+                                && !LaunchEntries.IsCustom(result[i]) && SameValue(result[i].Name, s.DisplayName)
+                                && (isHidden == null || isHidden(result[i].Path) == shellHidden)
+                                && string.IsNullOrEmpty(GetShortcutAppId(result[i], shortcutIds))) == 1)
                         {
                             stats.SkippedStoreDuplicate++;
                             continue;
@@ -424,6 +402,7 @@ namespace Clover
             //
             // 按 名称拼音键 → 路径 排序。不依赖 Dictionary 枚举顺序，
             // 同样输入每次结果完全一致（用户要求"去重结果确定性"）。
+            result.RemoveAll(superseded.Contains);
             result.Sort(delegate(AppItem a, AppItem b)
             {
                 if (a == null) return b == null ? 0 : 1;
@@ -466,7 +445,7 @@ namespace Clover
                 for (int i = 0; i < startMenu.Count; i++)
                 {
                     AppItem a = startMenu[i];
-                    if (a == null || LaunchEntries.IsCustom(a)) continue;
+                    if (a == null || !a.Launchable || string.IsNullOrWhiteSpace(a.Name) || LaunchEntries.IsCustom(a)) continue;
                     // 商店/shell 条目不参与（它们的去重在后面的 AppsFolder 段做）
                     if (a.Path != null && AppPaths.IsShellPath(a.Path)) continue;
 
@@ -492,35 +471,29 @@ namespace Clover
                     if (IsSharedHost(kv.Key)) continue;
 
                     // 组内找主快捷方式：名称与 exe 名归一化后一致
-                    string exeNorm = ExeNormOfKey(kv.Key);
+                    string target = kv.Key.Split('\0')[0];
                     int primary = -1;
-                    if (!string.IsNullOrEmpty(exeNorm))
+                    foreach (int i in g)
                     {
-                        foreach (int i in g)
-                        {
-                            AppItem a = startMenu[i];
-                            if (a == null || string.IsNullOrWhiteSpace(a.Name) || a.Path == null
-                                || !a.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (NameMatch.Canonical(a.Name) == exeNorm && (primary < 0
-                                || string.Compare(a.Path, startMenu[primary].Path, StringComparison.OrdinalIgnoreCase) < 0)) primary = i;
-                        }
-                    }
-
-                    // Equivalent automatic shortcuts need no EXE-name match. Shared
-                    // command/script hosts are deliberately conservative; explicit
-                    // panel actions never participate in source-alias deduplication.
-                    if (primary < 0 && !IsSharedHost(kv.Key))
-                    {
-                        List<int> shortcuts = g.FindAll(i => startMenu[i].Path != null && startMenu[i].Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase));
-                        shortcuts.Sort((left, right) => string.Compare(startMenu[left].Path, startMenu[right].Path, StringComparison.OrdinalIgnoreCase));
-                        if (shortcuts.Count > 0) primary = shortcuts[0];
+                        AppItem item = startMenu[i];
+                        if (item.Source == AppPaths.SourceStartupFolder) continue;
+                        if (primary < 0 || IsShortcut(item) && !IsShortcut(startMenu[primary])
+                            || IsShortcut(item) == IsShortcut(startMenu[primary]) && CompareShortcuts(item, startMenu[primary], target) < 0) primary = i;
                     }
                     if (primary < 0) continue;
+                    bool hasShortcut = IsShortcut(startMenu[primary]);
 
                     foreach (int i in g)
                     {
-                        if (i != primary)
-                        { drop.Add(i); AddAlias(startMenu[primary], startMenu[i].Path); foreach (string alias in startMenu[i].AliasPaths) AddAlias(startMenu[primary], alias); }
+                        if (i != primary && (hasShortcut || startMenu[i].Source == AppPaths.SourceStartupFolder))
+                        {
+                            drop.Add(i);
+                            AppItem keptApp = startMenu[primary], aliasApp = startMenu[i];
+                            RecordMerge(keptApp, aliasApp.Path, aliasApp.Name, aliasApp.Source, SameAction);
+                            foreach (string alias in aliasApp.AliasPaths) AddAlias(keptApp, alias);
+                            foreach (string name in aliasApp.AliasNames) AddAliasName(keptApp, name);
+                            keptApp.MergedSources.AddRange(aliasApp.MergedSources);
+                        }
                     }
                 }
 
@@ -593,101 +566,232 @@ namespace Clover
             catch { return null; }
         }
 
-        static bool IsSharedHost(string key)
+        internal static bool IsSharedHost(string key)
         {
             string name = ExeNormOfKey(key);
             return Array.IndexOf(new[] { "cmd", "powershell", "pwsh", "python", "pythonw", "rundll32", "wscript", "cscript", "mshta" }, name) >= 0;
         }
+
+        static bool IsShortcut(AppItem app)
+        { return app != null && (app.Path ?? "").EndsWith(".lnk", StringComparison.OrdinalIgnoreCase); }
+
+        static readonly Regex AlternateLabel = new Regex(@"\s*[(（][^()（）]*[)）]\s*$", RegexOptions.CultureInvariant);
+
+        static int CompareShortcuts(AppItem left, AppItem right, string target)
+        {
+            string stem = ExeNormOfKey(target);
+            int first = ShortcutRank(left, stem), second = ShortcutRank(right, stem);
+            int rank = first.CompareTo(second);
+            return rank != 0 ? rank : string.Compare(left.Path, right.Path, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static int ShortcutRank(AppItem app, string stem)
+        {
+            string name = (app.Name ?? "").Trim();
+            return NameMatch.Canonical(name) == stem ? 0 : AlternateLabel.IsMatch(name) ? 2 : 1;
+        }
+
+        static readonly Regex ArchitectureSuffix = new Regex(@"(?:[ ._-]?(?:arm64|x64|x86|amd64|32bit|64bit|32|64))$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        static readonly Regex ProxySuffix = new Regex(@"proxy$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        static readonly Regex ProxyLabel = new Regex(@"\s*[(（][^()（）]*(?:代理|\bproxy\b)[^()（）]*[)）]\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         // Registration is inventory, not a second user action. A wrapper/core
         // association additionally needs a sibling Start/Launcher naming relation
         // and the same embedded signer certificate. This is grouping evidence,
         // NOT a security/trust certification or permission to execute the file.
         internal static bool MatchesRegistration(AppItem app, RegistryScanner.Entry registration)
+        { return RegistrationReason(app, registration) != null; }
+
+        internal static HashSet<string> RegistrationTargets(IEnumerable<RegistryScanner.Entry> records)
         {
-            if (app == null || registration == null || LaunchEntries.IsCustom(app)) return false;
-            string target = LaunchEntries.Target(app), core = registration.LaunchPath;
-            if (string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(core)) return false;
-            if (AppPaths.Normalize(target) == AppPaths.Normalize(core)) return true;
-            try
-            {
-                if (app.Source != AppPaths.SourceStartMenu || !app.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
-                    || !File.Exists(target) || !File.Exists(core)
-                    || AppPaths.Normalize(Path.GetDirectoryName(target)) != AppPaths.Normalize(Path.GetDirectoryName(core))) return false;
-                string stem = Path.GetFileNameWithoutExtension(core), wrapper = Path.GetFileNameWithoutExtension(target);
-                if (!string.Equals(wrapper, stem + "Start", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(wrapper, stem + "Launcher", StringComparison.OrdinalIgnoreCase)) return false;
-                using (var left = new X509Certificate2(X509Certificate.CreateFromSignedFile(target)))
-                using (var right = new X509Certificate2(X509Certificate.CreateFromSignedFile(core)))
-                    return string.Equals(left.Thumbprint, right.Thumbprint, StringComparison.OrdinalIgnoreCase);
-            }
-            catch { return false; }
+            return new HashSet<string>(records.Where(r => r != null && r.Launchable && !string.IsNullOrWhiteSpace(r.LaunchPath))
+                .Select(r => AppPaths.Normalize(r.LaunchPath)), StringComparer.OrdinalIgnoreCase);
         }
 
-            /// <summary>
-            /// 结果里是否已有「同一个软件」的条目（用于过滤非真商店的 AppsFolder 入口）。
-            ///
-            /// 只按**归一化名称**匹配，不按目标路径：
-            ///   · 非真商店条目的 Path 是 shell:AppsFolder\Chrome，没有文件目标可解析
-            ///   · 名称匹配足够可靠（Chrome ↔ Google Chrome 这种差异靠 Contains 兜住）
-            ///
-            /// 为什么不用「目标路径」：shell 路径无法解析出 exe，
-            /// 强行解析会误伤（把 Chrome 的 AppsFolder 入口当成独立软件）。
-            /// </summary>
-            static bool HasExistingEntry(List<AppItem> result, Dictionary<string, List<int>> byName, string displayName)
+        internal static string RegistrationReason(AppItem app, RegistryScanner.Entry registration, HashSet<string> registeredTargets = null, string knownTarget = null)
+        {
+            if (app == null || registration == null || LaunchEntries.IsCustom(app) || !app.Launchable) return null;
+            string target = knownTarget ?? LaunchEntries.Target(app), core = registration.LaunchPath;
+            if (string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(core)) return null;
+            string targetKey = AppPaths.Normalize(target), coreKey = AppPaths.Normalize(core);
+            if (targetKey == coreKey)
+                return !IsShortcut(app) || !IsSharedHost(targetKey) || ShortcutResolver.ResolveDedupKey(app.Path) == coreKey ? SameExecutable : null;
+            if (registeredTargets != null && registeredTargets.Contains(targetKey)) return null;
+            try
             {
-                try
+                if (app.Source != AppPaths.SourceStartMenu || !IsShortcut(app)
+                    || IsSharedHost(coreKey)) return null;
+                string targetDirectory = AppPaths.Normalize(Path.GetDirectoryName(target));
+                string installDirectory = AppPaths.Normalize(Path.GetDirectoryName(core));
+                string stem = Path.GetFileNameWithoutExtension(core), wrapper = Path.GetFileNameWithoutExtension(target);
+                if (targetDirectory != installDirectory)
+                    return ProxyLabelMatches(app.Name, registration.DisplayName, registration.Version)
+                        && LocalExecutable(core) && ProxyIconTarget(app.Path, target) == coreKey ? ProxyEntry : null;
+
+                if (!LocalExecutable(target) || !LocalExecutable(core)) return null;
+
+                if (string.Equals(wrapper, stem + "Start", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(wrapper, stem + "Launcher", StringComparison.OrdinalIgnoreCase))
+                    return SameSigner(target, core) ? LauncherEntry : null;
+
+                // Some input methods register an engine icon instead of a user launch command.
+                // Verify the explicit settings action, sibling family, product and version before hiding it.
+                const string serverSuffix = "_server";
+                if (stem.EndsWith(serverSuffix, StringComparison.OrdinalIgnoreCase)
+                    && SameValue(wrapper, stem.Substring(0, stem.Length - serverSuffix.Length) + "_update")
+                    && SameValue(app.Name, registration.DisplayName))
                 {
-                    string n = NameMatch.Normalize(displayName);
-                    if (string.IsNullOrEmpty(n)) return false;
-
-                    // 精确名称命中
-                    List<int> same;
-                    if (byName.TryGetValue(n, out same) && same.Count > 0) return true;
-
-                    // 包含关系兜底（Google Chrome vs Chrome）
-                    foreach (AppItem a in result)
-                    {
-                        if (a == null) continue;
-                        if (AppPaths.IsShellPath(a.Path)) continue;   // 只和真实文件条目比
-                        string an = NameMatch.Normalize(a.Name);
-                        if (string.IsNullOrEmpty(an)) continue;
-                        if (an == n) return true;
-                        if (n.Length >= 4 && an.Length >= 4 &&
-                            (an.IndexOf(n, StringComparison.Ordinal) >= 0 ||
-                             n.IndexOf(an, StringComparison.Ordinal) >= 0))
-                            return true;
-                    }
-                    return false;
+                    var link = ShortcutResolver.Read(app.Path);
+                    var settings = FileVersionInfo.GetVersionInfo(target);
+                    var engine = FileVersionInfo.GetVersionInfo(core);
+                    return link != null && string.Equals(link.Arguments.Trim(), "-showsetting", StringComparison.Ordinal)
+                        && SameValue(settings.ProductName, registration.DisplayName)
+                        && SameValue(settings.CompanyName, engine.CompanyName)
+                        && SameValue(ProductVersion(settings), ProductVersion(engine))
+                        && SameValue(ProductVersion(engine), KnownVersion(registration.Version)) && SameSigner(target, core) ? SettingsEntry : null;
                 }
-                catch { return false; }
+
+                string left = ArchitectureSuffix.Replace(wrapper, ""), right = ArchitectureSuffix.Replace(stem, "");
+                if (left.Length == 0 || !string.Equals(left, right, StringComparison.OrdinalIgnoreCase)
+                    || left == wrapper && right == stem || !SameSigner(target, core)) return null;
+                var a = FileVersionInfo.GetVersionInfo(target);
+                var b = FileVersionInfo.GetVersionInfo(core);
+                return SameValue(a.ProductName, b.ProductName) && SameValue(a.CompanyName, b.CompanyName)
+                    && SameValue(ProductVersion(a), ProductVersion(b)) ? ArchitectureEntry : null;
             }
+            catch { return null; }
+        }
+
+        static bool LocalExecutable(string path)
+        {
+            return path.Length > 3 && char.IsLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')
+                && path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(path);
+        }
+
+        static bool SameSigner(string left, string right)
+        {
+            using (var a = X509Certificate.CreateFromSignedFile(left))
+            using (var b = X509Certificate.CreateFromSignedFile(right))
+                return SameValue(a.GetCertHashString(), b.GetCertHashString());
+        }
+
+        static bool SameValue(string a, string b)
+        { return !string.IsNullOrWhiteSpace(a) && string.Equals(a.Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase); }
+
+        static string ProductVersion(FileVersionInfo info)
+        { return KnownVersion(string.IsNullOrWhiteSpace(info.ProductVersion) ? info.FileVersion : info.ProductVersion); }
+
+        internal static string KnownVersion(string value)
+        {
+            string version = (value ?? "").Trim();
+            return Regex.IsMatch(version, @"\A0+(?:[.\s,]0+)*\z", RegexOptions.CultureInvariant) ? "" : version;
+        }
+
+        internal static string ProxyIconTarget(string path, string target)
+        {
+            // The icon path is a candidate, not ownership. Callers require a
+            // matching installation registration and an independently matching label.
+            if (string.IsNullOrEmpty(target) || !(path ?? "").EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) return "";
+            try
+            {
+                if (!ProxySuffix.IsMatch(Path.GetFileNameWithoutExtension(target)) || !LocalExecutable(target)) return "";
+                var link = ShortcutResolver.Read(path);
+                string icon = link == null ? "" : (link.IconLocation ?? "").Trim();
+                int comma = icon.LastIndexOf(',');
+                int index;
+                if (comma >= 0 && int.TryParse(icon.Substring(comma + 1), out index)) icon = icon.Substring(0, comma);
+                icon = Environment.ExpandEnvironmentVariables(icon.Trim().Trim('"'));
+                if (!LocalExecutable(icon) || IsSharedHost(icon)
+                    || AppPaths.Normalize(Path.GetDirectoryName(icon)) == AppPaths.Normalize(Path.GetDirectoryName(target))) return "";
+                var metadata = FileVersionInfo.GetVersionInfo(target);
+                return string.IsNullOrWhiteSpace(metadata.ProductName) && ProductVersion(metadata).Length == 0 ? AppPaths.Normalize(icon) : "";
+            }
+            catch { return ""; }
+        }
+
+        internal static bool ProxyLabelMatches(string name, string registeredName, string version)
+        {
+            registeredName = (registeredName ?? "").Trim();
+            version = KnownVersion(version);
+            if (version.Length > 0)
+                registeredName = Regex.Replace(registeredName, @"\s+v?" + Regex.Escape(version) + "$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            name = ProxyLabel.Replace(name ?? "", "").Trim();
+            return name.Length > 0 && string.Equals(NameMatch.Fold(name), NameMatch.Fold(registeredName), StringComparison.Ordinal);
+        }
+
+        internal static void NoteInstallationTarget(AppItem app, RegistryScanner.Entry registration)
+        {
+            if (string.IsNullOrEmpty(app.InstallationTarget)) app.InstallationTarget = registration.LaunchPath;
+            AddAliasName(app, registration.DisplayName);
+        }
+
+        static string GetShortcutAppId(AppItem app, Dictionary<string, string> shortcutIds)
+        {
+            if (!string.IsNullOrEmpty(app.Aumid)) return app.Aumid;
+            if (!IsShortcut(app)) return null;
+            string id;
+            if (!shortcutIds.TryGetValue(app.Path, out id)) shortcutIds[app.Path] = id = StoreAppScanner.ReadShortcutAppId(app.Path);
+            return id;
+        }
+
+        static AppItem FindLegacyShellAlias(IEnumerable<AppItem> apps, StoreAppScanner.Entry shell, Dictionary<string, string> shortcutIds)
+        {
+            string target = shell.TargetPath ?? "";
+            bool hasFileTarget = LocalExecutable(target);
+            string normalized = AppPaths.Normalize(target);
+            AppItem byId = null, byAction = null;
+            bool ambiguousId = false, ambiguousAction = false;
+            foreach (var app in apps)
+            {
+                if (!app.Launchable || app.ExcludedEntry || AppPaths.IsShellPath(app.Path) || LaunchEntries.IsCustom(app)) continue;
+                string resolved = LaunchEntries.Target(app);
+                if (hasFileTarget && AppPaths.Normalize(resolved) != normalized) continue;
+                if (!hasFileTarget && !string.IsNullOrEmpty(resolved) && (shell.HasActionEvidence || !SameValue(app.Name, shell.DisplayName))) continue;
+                string id = GetShortcutAppId(app, shortcutIds);
+                if (string.Equals(id, shell.Aumid, StringComparison.OrdinalIgnoreCase))
+                {
+                    var link = IsShortcut(app) ? ShortcutResolver.Read(app.Path) : null;
+                    if (shell.HasActionEvidence && link != null && (!string.Equals(link.Arguments.Trim(), (shell.Arguments ?? "").Trim(), StringComparison.Ordinal)
+                        || link.RunAs || link.WindowStyle != 1)) continue;
+                    if (hasFileTarget && !string.IsNullOrWhiteSpace(shell.WorkingDirectory) && !string.Equals(ShortcutResolver.ResolveDedupKey(app.Path),
+                        ShortcutResolver.ActionKey(target, shell.Arguments, shell.WorkingDirectory, 1, false), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (byId != null) ambiguousId = true;
+                    byId = app;
+                }
+                else if (hasFileTarget && string.IsNullOrEmpty(id) && !IsSharedHost(normalized)
+                    && string.Equals(ShortcutResolver.ResolveDedupKey(app.Path),
+                        ShortcutResolver.ActionKey(target, shell.Arguments, shell.WorkingDirectory, 1, false), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (byAction != null) ambiguousAction = true;
+                    byAction = app;
+                }
+            }
+            return ambiguousId ? null : byId ?? (ambiguousAction ? null : byAction);
+        }
 
         /// <summary>
-        /// 把条目登记进三个索引。
-        ///
-        /// **路径索引用的是「去重键」而不是原始 Path**：
-        ///   · .lnk → 解析出的真实 exe 路径（这样才能和注册表的 exe 路径匹配）
-        ///   · .exe / shell 路径 → 归一化后原样
-        ///   · 解析失败 → 不登记路径索引（该条目只能靠名称匹配）
-        ///
-        /// 注意：**不修改 a.Path**。原始路径保持原样，避免破坏启动行为
-        /// （用户明确要求"不要为了去重修改原始 AppItem 的启动路径"）。
+        /// 索引完整启动动作，旧版 AppsFolder 缓存另用名称索引。
         /// </summary>
         static void Index(Dictionary<string, int> byPath,
-                          Dictionary<string, int> byNamePublisher,
                           Dictionary<string, List<int>> byName,
                           AppItem a, int idx, Stats stats)
         {
             try
             {
-                if (a == null) return;
+                if (a == null || LaunchEntries.IsCustom(a)) return;
 
                 // ---- 路径索引（用去重键）----
                 string key = ShortcutResolver.ResolveDedupKey(a.Path);
                 if (!string.IsNullOrEmpty(key))
                 {
                     if (!byPath.ContainsKey(key)) byPath[key] = idx;
+                    if (IsShortcut(a) && !IsSharedHost(key))
+                    {
+                        a.ScannedLaunchTarget = key.Split('\0')[0];
+                        AddAliasName(a, Path.GetFileNameWithoutExtension(a.ScannedLaunchTarget));
+                    }
                 }
                 else if (!string.IsNullOrEmpty(a.Path)
                          && a.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
@@ -696,11 +800,6 @@ namespace Clover
                     if (stats != null && stats.PathUnresolvedSamples.Count < 10)
                         stats.PathUnresolvedSamples.Add(a.Name + "  (" + a.Path + ")");
                 }
-
-                // ---- 名称+发布者索引 ----
-                string nk = NameKey(a.Name, a.Publisher);
-                if (nk != null && !byNamePublisher.ContainsKey(nk))
-                    byNamePublisher[nk] = idx;
 
                 // ---- 名称索引 ----
                 string n = NameMatch.Normalize(a.Name);
@@ -718,23 +817,41 @@ namespace Clover
             catch { }
         }
 
-        /// <summary>
-        /// 名称+发布者组合键。任一为空时返回 null（不参与该级匹配）。
-        /// </summary>
-        static string NameKey(string name, string publisher)
+        static void AddAlias(AppItem app, string path, string name = null)
         {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(name)) return null;
-                if (string.IsNullOrWhiteSpace(publisher)) return null;
-                return NameMatch.Normalize(name) + "|" + NameMatch.Normalize(publisher);
-            }
-            catch { return null; }
-        }
-        static void AddAlias(AppItem app, string path)
-        {
-            if (!string.Equals(app.Path, path, StringComparison.OrdinalIgnoreCase)
+            if (!string.IsNullOrWhiteSpace(path) && !string.Equals(app.Path, path, StringComparison.OrdinalIgnoreCase)
                 && !app.AliasPaths.Exists(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase))) app.AliasPaths.Add(path);
+            AddAliasName(app, name);
+        }
+
+        internal static void RecordMerge(AppItem app, string path, string name, string source, string reason, bool inheritState = true)
+        {
+            if (inheritState) AddAlias(app, path, name);
+            else AddAliasName(app, name);
+            if (!app.MergedSources.Exists(note => note.Source == source && SameValue(note.Path, path) && SameValue(note.Name, name)))
+                app.MergedSources.Add(new MergedAppSource(path, name, source, reason));
+        }
+
+        internal static HashSet<string> RepresentedPaths(IEnumerable<AppItem> apps)
+        {
+            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AppItem app in apps)
+            {
+                if (app == null) continue;
+                paths.Add(AppPaths.Normalize(app.Path));
+                paths.Add(AppPaths.Normalize(app.InstallationTarget));
+                paths.Add(AppPaths.Normalize(app.ScannedLaunchTarget));
+                foreach (var path in app.AliasPaths) paths.Add(AppPaths.Normalize(path));
+                foreach (var source in app.MergedSources) paths.Add(AppPaths.Normalize(source.Path));
+            }
+            paths.Remove("");
+            return paths;
+        }
+
+        static void AddAliasName(AppItem app, string name)
+        {
+            if (!string.IsNullOrWhiteSpace(name) && !SameValue(app.Name, name)
+                && !app.AliasNames.Exists(existing => SameValue(existing, name))) app.AliasNames.Add(name);
         }
 
         /// <summary>
@@ -743,7 +860,7 @@ namespace Clover
         /// 只补**空的**字段，不覆盖已有值 —— 开始菜单那条更接近用户认知。
         /// 启动路径也只在原条目不可启动时才替换。
         /// </summary>
-        static void MergeInto(AppItem target, RegistryScanner.Entry r, Stats stats, string reason)
+        internal static void MergeInto(AppItem target, RegistryScanner.Entry r, Stats stats, string reason)
         {
             try
             {
@@ -751,7 +868,7 @@ namespace Clover
 
                 bool filled = false;
 
-                if (string.IsNullOrEmpty(target.Version) && !string.IsNullOrEmpty(r.Version))
+                if (KnownVersion(target.Version).Length == 0 && KnownVersion(r.Version).Length > 0)
                 { target.Version = r.Version; filled = true; }
                 if (string.IsNullOrEmpty(target.Publisher) && !string.IsNullOrEmpty(r.Publisher))
                 { target.Publisher = r.Publisher; filled = true; }
@@ -777,46 +894,6 @@ namespace Clover
                 }
             }
             catch { }
-        }
-
-        /// <summary>
-        /// 判断两个路径的 exe 文件名是否相同（忽略大小写）。
-        ///
-        /// 用于名称兜底合并的第五道校验：同名 + 同 exe 名 + 双方无发布者，
-        /// 三条证据都指向同一程序才合并。
-        ///
-        /// .lnk 会先解析出目标再比 —— 否则 `7zFM.exe` 与 `7-Zip File Manager.lnk`
-        /// 永远比不上（一个是 lnk 名，一个是 exe 名）。
-        /// </summary>
-        static bool SameExeName(string pathA, string pathB)
-        {
-            try
-            {
-                string a = ExeNameOf(pathA);
-                string b = ExeNameOf(pathB);
-                if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
-                return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-            }
-            catch { return false; }
-        }
-
-        static string ExeNameOf(string path)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(path)) return null;
-                string p = path.Trim().Trim('"');
-
-                if (p.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
-                {
-                    string target = ShortcutResolver.Resolve(p);
-                    if (string.IsNullOrEmpty(target)) return null;
-                    p = target;
-                }
-                if (AppPaths.IsShellPath(p)) return null;
-                return Path.GetFileName(p);
-            }
-            catch { return null; }
         }
 
         static string Trim(string s, int n)

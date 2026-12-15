@@ -26,7 +26,7 @@ namespace Clover
         /// <summary>lnk 路径 → 完整入口身份与文件状态。</summary>
         internal sealed class Link
         {
-            internal string Target, Arguments, WorkingDirectory;
+            internal string Target, Arguments, WorkingDirectory, IconLocation;
             internal int WindowStyle;
             internal bool RunAs;
             internal long Modified, Length;
@@ -121,10 +121,12 @@ namespace Clover
                     BindingFlags.GetProperty, null, sc, null);
                 string s = tp as string;
 
-                // WScript.Shell 对无效快捷方式返回空串而不是 null，统一成 null
-                if (string.IsNullOrWhiteSpace(s)) return null;
+                // 普通 Shell 快捷方式可能没有文件目标，但其启动选项仍可读取。
                 string arguments = sc.GetType().InvokeMember("Arguments", BindingFlags.GetProperty, null, sc, null) as string;
                 string directory = sc.GetType().InvokeMember("WorkingDirectory", BindingFlags.GetProperty, null, sc, null) as string;
+                string icon = null;
+                try { icon = sc.GetType().InvokeMember("IconLocation", BindingFlags.GetProperty, null, sc, null) as string; }
+                catch { }
                 int style = Convert.ToInt32(sc.GetType().InvokeMember("WindowStyle", BindingFlags.GetProperty, null, sc, null));
                 bool runAs;
                 using (FileStream input = new FileStream(lnkPath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -133,7 +135,8 @@ namespace Clover
                     if (input.Length < 76 || reader.ReadUInt32() != 76) return null;
                     input.Position = 20; runAs = (reader.ReadUInt32() & 0x2000) != 0;
                 }
-                return new Link { Target = s.Trim(), Arguments = arguments ?? "", WorkingDirectory = directory ?? "", WindowStyle = style, RunAs = runAs };
+                return new Link { Target = string.IsNullOrWhiteSpace(s) ? null : s.Trim(), Arguments = arguments ?? "", WorkingDirectory = directory ?? "", IconLocation = icon,
+                    WindowStyle = style, RunAs = runAs };
             }
             catch { return null; }
             finally
@@ -178,14 +181,7 @@ namespace Clover
                     // Arguments are case-sensitive content (URLs, scripts, profiles).
                     // Encode their UTF-8 bytes so an ordinal-ignore-case path map cannot
                     // collapse distinct entry points. The original launch path is untouched.
-                    string args = link.Arguments.Trim();
-                    string directory = AppPaths.Normalize(link.WorkingDirectory);
-                    string defaultDirectory = AppPaths.Normalize(Path.GetDirectoryName(target));
-                    return AppPaths.Normalize(target) + (args.Length == 0 ? "" : "\0args:"
-                        + BitConverter.ToString(System.Text.Encoding.UTF8.GetBytes(args)))
-                        + (directory.Length == 0 || directory == defaultDirectory ? "" : "\0cwd:" + directory)
-                        + (link.WindowStyle == 1 ? "" : "\0show:" + link.WindowStyle)
-                        + (link.RunAs ? "\0runas" : "");
+                    return ActionKey(target, link.Arguments, link.WorkingDirectory, link.WindowStyle, link.RunAs);
                 }
 
                 // 其他（.exe 等）：直接归一化
@@ -193,6 +189,21 @@ namespace Clover
             }
             catch { return null; }
         }
+
+        internal static string ActionKey(string target, string arguments, string workingDirectory, int style, bool runAs)
+        {
+            string args = (arguments ?? "").Trim();
+            string directory = NormalizeWorkingDirectory(workingDirectory);
+            string defaultDirectory = NormalizeWorkingDirectory(Path.GetDirectoryName(target));
+            return AppPaths.Normalize(target) + (args.Length == 0 ? "" : "\0args:"
+                + BitConverter.ToString(System.Text.Encoding.UTF8.GetBytes(args)))
+                + (directory.Length == 0 || directory == defaultDirectory ? "" : "\0cwd:" + directory)
+                + (style == 1 ? "" : "\0show:" + style)
+                + (runAs ? "\0runas" : "");
+        }
+
+        internal static string NormalizeWorkingDirectory(string directory)
+        { return AppPaths.Normalize(Environment.ExpandEnvironmentVariables(directory ?? "")).TrimEnd('\\'); }
 
         /// <summary>清空缓存（重新扫描时调用）。</summary>
         public static void Clear()

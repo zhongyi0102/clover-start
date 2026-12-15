@@ -179,28 +179,6 @@ namespace Clover
         /// </summary>
         public string WeWallpaperFile = "";
 
-        // ---------- 「文件」标签（2-3 新增）----------
-
-        /// <summary>是否显示内置「文件」标签。关掉后仍保留「常用」「全部」「虚拟桌面」。</summary>
-        public bool ShowFilesTab = true;
-
-        /// <summary>
-        /// **已废弃，仅用于一次性迁移**。旧版单选来源。
-        /// 首次读取时若 filesSources 为空且此值非空，把它当作唯一选中项；之后不再写。
-        /// </summary>
-        public string FilesSource = "";
-
-        /// <summary>
-        /// 「文件」列表排序，格式 `列:方向`（如 `name:asc` / `modified:desc` / `size:desc`）。
-        /// 兼容旧值：只有列名（如 `modified`）时按降序兜底。非法值回退 `modified:desc`。
-        public string FilesSort = "modified:desc";
-
-        /// <summary>
-        /// 「文件」标签多选来源（FileFolders 里若干 path）。
-        /// 空列表 = 没选 = 显示所有来源的文件。
-        /// </summary>
-        public List<string> FilesSources = new List<string>();
-
         /// <summary>
         /// **手动标记为低价值**的应用路径（用户右键操作）。
         /// 优先级高于自动规则 —— 在这里的一律沉底。
@@ -366,6 +344,30 @@ namespace Clover
         /// </summary>
         public static Action<string> Warn = delegate { };
 
+        public string PanelShortcut = "Ctrl+Alt+Space";
+        public bool SingleClickLaunch;
+        public string CommonSortMode = "smart";
+        public int CommonRetentionDays = 3;
+        public string AllSortMode = "name";
+
+        public static string SanitizeCommonSort(string mode)
+        {
+            if (mode == "recent" || mode == "frequent") return mode;
+            return "smart";
+        }
+
+        public static int SanitizeRetentionDays(int days)
+        {
+            if (days == 0 || days == 3 || days == 7 || days == 30) return days;
+            return days < 0 ? 3 : Math.Min(365, days);
+        }
+
+        public static string SanitizeAllSort(string mode)
+        {
+            if (mode == "frequent" || mode == "installed" || mode == "category") return mode;
+            return "name";
+        }
+
         public static Settings Load(string baseDir)
         {
             Settings s = new Settings();
@@ -380,6 +382,11 @@ namespace Clover
                 if (d == null) return s;
 
                 object v;
+                if (d.TryGetValue("panelShortcut", out v) && v is string) s.PanelShortcut = (string)v;
+                if (d.TryGetValue("singleClickLaunch", out v) && v != null) s.SingleClickLaunch = Convert.ToBoolean(v);
+                if (d.TryGetValue("commonSortMode", out v) && v is string) s.CommonSortMode = SanitizeCommonSort((string)v);
+                if (d.TryGetValue("commonRetentionDays", out v) && v != null) s.CommonRetentionDays = SanitizeRetentionDays(Convert.ToInt32(v));
+                if (d.TryGetValue("allSortMode", out v) && v is string) s.AllSortMode = SanitizeAllSort((string)v);
                 if (d.TryGetValue("hideTaskbar", out v) && v != null) s.HideTaskbar = Convert.ToBoolean(v);
                 if (d.TryGetValue("miniTaskbar", out v) && v != null) s.MiniTaskbar = Convert.ToBoolean(v);
                 if (d.TryGetValue("taskbarHiding", out v) && v != null) s.TaskbarHiding = Convert.ToBoolean(v);
@@ -407,23 +414,6 @@ namespace Clover
                 s.WeWallpaperType = ReadString(d, "weWallpaperType", "", null);
                 s.WeWallpaperFile = ReadString(d, "weWallpaperFile", "", null);
                 s.GlassAccent = ReadColor(d, "glassAccent", s.GlassAccent);
-                // ---- 「文件」标签（缺键用默认值，非法值回退）----
-                if (d.TryGetValue("showFilesTab", out v) && v != null)
-                {
-                    try { s.ShowFilesTab = Convert.ToBoolean(v); }
-                    catch { Log.Warn("settings.showFilesTab 不是布尔值，已用默认 true"); }
-                }
-                // ---- 来源多选 ----
-                s.FilesSource = ReadString(d, "filesSource", s.FilesSource, null);
-                s.FilesSources = ReadStringList(d, "filesSources");
-
-                // 一次性迁移：filesSources 为空、旧 filesSource 有值 → 当作唯一选中项
-                // 迁移后不再写 filesSource（Save 时固定写空串）
-                if (s.FilesSources.Count == 0 && !string.IsNullOrEmpty(s.FilesSource))
-                {
-                    s.FilesSources.Add(s.FilesSource);
-                    Log.Warn("settings: 已把旧 filesSource 迁移到 filesSources");
-                }
                 s.LowValueMarked = ReadStringList(d, "lowValueMarked");
                 s.LowValueUnmarked = ReadStringList(d, "lowValueUnmarked");
                 // 低价值段折叠：缺键 → false（展开，等于改动前的行为）
@@ -446,7 +436,6 @@ namespace Clover
                 s.DesktopKeepTargets = ReadStringList(d, "desktopKeepTargets");
                 s.DesktopRemoved = ReadObjectList(d, "desktopRemoved");
                 s.DesktopPendingAdmin = ReadObjectList(d, "desktopPendingAdmin");
-                s.FilesSort = ReadFilesSort(d, "filesSort", s.FilesSort);
                 // 文字清晰保底：缺键时用默认 true（老配置也享受保底）
                 if (d.TryGetValue("textContrastGuard", out v) && v != null)
                 {
@@ -494,7 +483,7 @@ namespace Clover
                 {
                     string previous;
                     // A second loaded instance must not overwrite fields it never changed.
-                    if (field.Key == "filesSource" || Array.IndexOf(forceFields ?? new string[0], field.Key) >= 0 || !d.ContainsKey(field.Key) || savedValues == null || !savedValues.TryGetValue(field.Key, out previous)
+                    if (Array.IndexOf(forceFields ?? new string[0], field.Key) >= 0 || !d.ContainsKey(field.Key) || savedValues == null || !savedValues.TryGetValue(field.Key, out previous)
                         || previous != values[field.Key]) d[field.Key] = field.Value;
                 }
                 JsonIO.WriteResult result = JsonIO.WriteAtomic(path, ser.Serialize(d));
@@ -530,6 +519,11 @@ namespace Clover
                 d["taskbarHiding"] = TaskbarHiding;
                 d["hoverReveal"] = HoverReveal;
                 d["fullscreenDetect"] = FullscreenDetect;
+                d["panelShortcut"] = PanelShortcut;
+                d["singleClickLaunch"] = SingleClickLaunch;
+                d["commonSortMode"] = SanitizeCommonSort(CommonSortMode);
+                d["commonRetentionDays"] = SanitizeRetentionDays(CommonRetentionDays);
+                d["allSortMode"] = SanitizeAllSort(AllSortMode);
                 d["safeMode"] = SafeMode;
                 d["navCollapsed"] = NavCollapsed;
                 d["theme"] = Theme;
@@ -548,10 +542,6 @@ namespace Clover
                 d["weWallpaperFile"] = WeWallpaperFile;
                 d["glassAccent"] = GlassAccent;
                 d["textContrastGuard"] = TextContrastGuard;
-                d["showFilesTab"] = ShowFilesTab;
-                d["filesSource"] = "";   // 已废弃，迁移后固定写空
-                d["filesSources"] = FilesSources;
-                d["filesSort"] = FilesSort;
                 d["lowValueMarked"] = LowValueMarked;
                 d["lowValueUnmarked"] = LowValueUnmarked;
                 d["collapseLowValue"] = CollapseLowValue;
@@ -772,63 +762,6 @@ namespace Clover
             catch (Exception ex)
             {
                 Log.Warn("settings." + key + " 读取失败（" + ex.Message + "），已回退默认");
-                return def;
-            }
-        }
-
-        /// <summary>
-        /// 读预设名：必须是 custom 或任一内置预设，否则回退 def 并写日志。
-        ///
-        /// 为什么单独一个方法：白名单来自 AppearancePresets（集中定义），
-        /// 不在这里硬编码一份，避免两处不同步。
-        /// </summary>
-        /// <summary>
-        /// 读 filesSort，格式 `列:方向`：
-        ///   · `name:asc` / `modified:desc` / `size:desc`
-        ///   · 兼容旧值：只有列名（`modified`）→ 按降序兜底
-        ///   · 非法值 → 回退 def（`modified:desc`）
-        /// 只接受 modified / name / size 三列（type 已随排序按钮移除，但仍兼容旧值）。
-        /// </summary>
-        static string ReadFilesSort(Dictionary<string, object> d, string key, string def)
-        {
-            try
-            {
-                object v;
-                if (!d.TryGetValue(key, out v) || v == null) return def;
-                string s = Convert.ToString(v);
-                if (string.IsNullOrWhiteSpace(s)) return def;
-                s = s.Trim().ToLowerInvariant();
-
-                string col = s;
-                string dir = "desc";
-                int colon = s.IndexOf(':');
-                if (colon > 0)
-                {
-                    col = s.Substring(0, colon).Trim();
-                    string dpart = s.Substring(colon + 1).Trim();
-                    if (dpart == "asc" || dpart == "desc") dir = dpart;
-                    else
-                    {
-                        Log.Warn("settings." + key + " 方向非法（" + dpart + "），已用 desc");
-                    }
-                }
-
-                if (col == "modified" || col == "name" || col == "size")
-                    return col + ":" + dir;
-
-                // type 列已移除，旧配置回退到 modified:desc
-                if (col == "type")
-                {
-                    Log.Warn("settings." + key + " 的 type 列已移除，回退 modified:desc");
-                    return "modified:desc";
-                }
-
-                Log.Warn("settings." + key + " 值非法（" + s + "），已回退 " + def);
-                return def;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("settings." + key + " 读取失败（" + ex.Message + "），已回退 " + def);
                 return def;
             }
         }

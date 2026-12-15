@@ -26,11 +26,21 @@ namespace Clover
     /// </summary>
     public static class DeskImporter
     {
+        /// <summary>一次移动/复制的源→目标路径记录。</summary>
+        public class MoveEntry
+        {
+            public string From = "";
+            public string To = "";
+        }
+
         /// <summary>一次导入的结果。</summary>
         public class Result
         {
             /// <summary>成功复制进来的文件名（用于落位）。</summary>
             public List<string> Imported = new List<string>();
+
+            /// <summary>实际移动/复制的源→目标映射，供调用方同步引用与多入口路径。</summary>
+            public List<MoveEntry> Moved = new List<MoveEntry>();
 
             /// <summary>被过滤掉的（.exe/.lnk 等），不提示。</summary>
             public List<string> Skipped = new List<string>();
@@ -160,7 +170,7 @@ namespace Clover
         /// 完整版：可以显式指定移动还是复制。
         /// </summary>
         public static Result Import(IEnumerable<string> paths, string destDir,
-            DropSpec spec, ImportMode mode)
+            DropSpec spec, ImportMode mode, Func<string> destinationProblem = null)
         {
             Result r = new Result();
             FileOperationLifetime.Scope scope = null;
@@ -169,8 +179,9 @@ namespace Clover
                 scope = FileOperationLifetime.Enter("批量导入 → " + destDir);
                 if (paths == null || string.IsNullOrEmpty(destDir)) return r;
 
-                if (!Directory.Exists(destDir))
+                if (destinationProblem == null && !Directory.Exists(destDir))
                     Directory.CreateDirectory(destDir);
+                var guard = destinationProblem ?? DeskStorage.Guard(destDir, DeskStorage.Volume(destDir));
 
                 DropSpec rules = spec ?? DropSpec.ForDesk();
 
@@ -211,6 +222,13 @@ namespace Clover
                         continue;
                     }
 
+                    try
+                    {
+                        string issue = guard() ?? DeskStorage.SourceIssue(File.GetAttributes(src));
+                        if (issue != null) { r.Failed.Add(Path.GetFileName(src)); r.Reasons.Add(issue); continue; }
+                    }
+                    catch (Exception ex) { r.Failed.Add(Path.GetFileName(src)); r.Reasons.Add("无法读取源项目：" + ex.Message); continue; }
+
                     // 已经在目标目录里 → 视为成功，不重复搬
                     //
                     // 这种情况说明用户是从桌面页内部拖的，不该再复制/移动一次，
@@ -235,7 +253,7 @@ namespace Clover
                     else if (mode == ImportMode.Copy) useMove = false;
                     else useMove = IsFromDesktop(src);
 
-                    ImportOne(src, destDir, useMove, r);
+                    ImportOne(src, destDir, useMove, guard, r);
                 }
             }
             catch (Exception ex)
@@ -254,7 +272,7 @@ namespace Clover
         /// `useMove = false` 走 `VerifiedFileMove.Copy`（源保留）。
         /// 两条路共用同一套核对保证，只在最后「删不删源」上不同。
         /// </summary>
-        static void ImportOne(string src, string destDir, bool useMove, Result r)
+        static void ImportOne(string src, string destDir, bool useMove, Func<string> destinationProblem, Result r)
         {
             string name = Path.GetFileName(src);
             bool isFolder;
@@ -263,15 +281,19 @@ namespace Clover
 
             try
             {
+                if (useMove && !isFolder && src.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                    DesktopContentRules.EnsureShortcutWorkingDirectory(src);
+
                 string target = MakeUniqueTarget(destDir, name, isFolder);
 
                 VerifiedFileMove.Result done = useMove
-                    ? VerifiedFileMove.Move(src, target)
-                    : VerifiedFileMove.Copy(src, target);
+                    ? VerifiedFileMove.Move(src, target, destinationProblem)
+                    : VerifiedFileMove.Copy(src, target, destinationProblem);
 
                 if (!done.Ok) throw new IOException(done.Message);
 
                 r.Imported.Add(Path.GetFileName(done.Target));
+                r.Moved.Add(new MoveEntry { From = src, To = done.Target });
 
                 // 记一条能区分「搬走」和「复制」的日志：
                 // 出了问题时用户/我们需要一眼看出源文件该不该还在。

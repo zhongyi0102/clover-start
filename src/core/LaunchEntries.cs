@@ -48,7 +48,15 @@ namespace Clover
             if (app == null || string.IsNullOrWhiteSpace(app.Path) || AppPaths.IsShellPath(app.Path)) return "";
             return app.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ? ShortcutResolver.Resolve(app.Path) ?? "" : app.Path;
         }
-        internal static string Group(AppItem app) { string key = AppPaths.Normalize(IsCustom(app) ? app.EntryOwner : Target(app)); return key.Length > 0 ? key : AppPaths.Normalize(app.Path); }
+        internal static string ApplicationTarget(AppItem app)
+        { return string.IsNullOrEmpty(app.InstallationTarget) ? Target(app) : app.InstallationTarget; }
+        internal static string Group(AppItem app) { string key = AppPaths.Normalize(IsCustom(app) ? app.EntryOwner : ApplicationTarget(app)); return key.Length > 0 ? key : AppPaths.Normalize(app.Path); }
+        internal static bool IsOwner(AppItem app, string owner)
+        {
+            string path = AppPaths.Normalize(owner);
+            return app != null && path.Length > 0 && (Group(app) == path
+                || !IsCustom(app) && !string.IsNullOrEmpty(app.InstallationTarget) && AppPaths.Normalize(Target(app)) == path);
+        }
         internal static string Label(AppItem app) { return app.Name + (IsCustom(app) ? " · " + app.EntryPurpose : string.IsNullOrEmpty(app.DisplayQualifier) ? "" : " · " + app.DisplayQualifier); }
         internal static string Icon(AppItem app) { return IsCustom(app) ? app.EntryIcon : app.Path; }
         internal static bool IsLaunchableRegistration(RegistryScanner.Entry entry)
@@ -59,10 +67,11 @@ namespace Clover
                 && target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(target);
         }
         internal static List<RegistryScanner.Entry> ConflictedRegistrations(List<AppItem> apps, List<RegistryScanner.Entry> registrations, string baseDir,
-            Dictionary<RegistryScanner.Entry, string> reasons = null)
+            Dictionary<RegistryScanner.Entry, string> reasons = null, HashSet<string> registeredTargets = null)
         {
             List<RegistryScanner.Entry> conflicts = new List<RegistryScanner.Entry>();
             if (apps == null || registrations == null) return conflicts;
+            if (registeredTargets == null) registeredTargets = AppDedup.RegistrationTargets(registrations);
             string rolePath = Path.Combine(baseDir, "config", "app-classification.json");
             var read = JsonIO.ReadDetailed(rolePath);
             Dictionary<string, object> mapping = null;
@@ -89,17 +98,16 @@ namespace Clover
             }
             catch (Exception ex) { rolesUncertain = true; Log.Warn("分类配置待核对，仅暂缓有效同目标登记的合并：" + ex.Message); }
             var hidden = HiddenApps.Load(baseDir); var overrides = CategoryOverrides.Load(baseDir); var settings = Settings.Load(baseDir);
+            var shortcuts = apps.Where(app => app != null && app.Launchable && !IsCustom(app)
+                && app.Source == AppPaths.SourceStartMenu && (app.Path ?? "").EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                .Select(app => new { App = app, Target = Target(app) }).Where(s => File.Exists(s.Target)).ToArray();
             foreach (var registration in registrations.ToArray())
             {
                 if (!IsLaunchableRegistration(registration)) continue;
-                foreach (var app in apps)
+                foreach (var shortcut in shortcuts)
                 {
-                    // Only a resolvable formal shortcut can absorb installation metadata.
-                    // Missing targets are unknown identities, never matching empty paths.
-                    if (app == null || !app.Launchable || IsCustom(app) || string.IsNullOrWhiteSpace(app.Path)
-                        || app.Source != AppPaths.SourceStartMenu || !app.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) continue;
-                    string target = AppPaths.Normalize(Target(app));
-                    if (target.Length == 0 || !File.Exists(target) || !AppDedup.MatchesRegistration(app, registration)) continue;
+                    var app = shortcut.App;
+                    if (AppDedup.RegistrationReason(app, registration, registeredTargets, shortcut.Target) == null) continue;
                     object left = null, right = null;
                     if (mapping != null) { mapping.TryGetValue(HiddenApps.Normalize(app.Path), out left); mapping.TryGetValue(HiddenApps.Normalize(registration.LaunchPath), out right); }
                     List<string> differences = new List<string>();
@@ -228,11 +236,14 @@ namespace Clover
             internal DuplicateEntryException(Entry existing) : base("该入口已存在，未重复添加。已转到已有入口；未保存本次名称或用途。") { Existing = existing; }
         }
         internal static void Remove(string baseDir, Entry expected)
+        { Remove(baseDir, expected.Id, expected.Revision); }
+
+        internal static void Remove(string baseDir, string id, string revision)
         {
             lock (JsonIO.GateFor(FilePath(baseDir)))
             {
-                var data = Read(baseDir); var list = Items(data); var before = list.Find(item => Decode(item).Id == expected.Id);
-                if (before == null || Revision(before) != expected.Revision) throw new IOException("入口已改变，请刷新核对。");
+                var data = Read(baseDir); var list = Items(data); var before = list.Find(item => Decode(item).Id == id);
+                if (before == null || Revision(before) != revision) throw new IOException("入口已改变，请刷新核对。");
                 list.Remove(before); data["entries"] = list;
                 var written = JsonIO.WriteAtomicStrict(FilePath(baseDir), Serializer().Serialize(data));
                 if (!written.Success) throw new IOException("移除未保存：" + written.ErrorMessage);
@@ -245,10 +256,12 @@ namespace Clover
                 foreach (Entry entry in Load(baseDir))
                 {
                     if (!Regex.IsMatch(entry.Id ?? "", "^[0-9a-f]{32}$")) continue;
-                    AppItem owner = catalog.Apps.Find(a => !IsCustom(a) && Group(a) == AppPaths.Normalize(entry.Owner));
+                    AppItem owner = catalog.Apps.Find(a => !IsCustom(a) && IsOwner(a, entry.Owner));
+                    string ownerPath = owner != null && Group(owner) != AppPaths.Normalize(entry.Owner)
+                        ? ApplicationTarget(owner) : entry.Owner;
                     catalog.Apps.Add(new AppItem { Path = Identity(entry.Id), Name = entry.Name, Category = owner == null ? "其他" : owner.Category,
                         Source = "PanelEntry", LaunchExecutable = entry.Executable, LaunchArguments = entry.Arguments, LaunchDirectory = entry.Directory,
-                        EntryPurpose = entry.Purpose, EntryOwner = entry.Owner, EntryIcon = owner == null ? entry.Executable : owner.Path,
+                        EntryPurpose = entry.Purpose, EntryOwner = ownerPath, EntryIcon = owner == null ? entry.Executable : owner.Path,
                         EntryFingerprint = entry.Fingerprint, EntryRevision = entry.Revision });
                 }
             }
@@ -256,8 +269,10 @@ namespace Clover
         }
         internal static List<Candidate> Discover(AppItem owner)
         {
-            string target = Target(owner), directory = Path.GetDirectoryName(target);
             List<Candidate> result = new List<Candidate>();
+            string target = ApplicationTarget(owner);
+            if (string.IsNullOrEmpty(target) || AppPaths.IsShellPath(target)) return result;
+            string directory = Path.GetDirectoryName(target);
             if (string.IsNullOrEmpty(directory) || directory.StartsWith("\\\\") || !System.IO.Directory.Exists(directory)) return result;
             if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return result;
             foreach (string file in System.IO.Directory.EnumerateFiles(directory, "*.exe").Take(128).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))

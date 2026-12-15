@@ -128,6 +128,10 @@ namespace Clover
                 { Theme = Ui.AppliedTheme == Ui.ThemeMode.Dark ? Wpf.Ui.Appearance.ApplicationTheme.Dark : Wpf.Ui.Appearance.ApplicationTheme.Light };
             window.Resources.MergedDictionaries.Add(theme);
             window.Resources.MergedDictionaries.Add(new Wpf.Ui.Markup.ControlsDictionary());
+            // 让 WPF UI 控件（导航选中条、输入框聚焦线等）跟随归位的主题强调色，不再出现默认的 Windows 蓝。
+            window.Resources["SystemAccentColorPrimaryBrush"] = Ui.Accent;
+            window.Resources["AccentFillColorDefaultBrush"] = Ui.Accent;
+            window.Resources["AccentTextFillColorPrimaryBrush"] = Ui.AccentText;
             Action update = delegate
             {
                 theme.Theme = Ui.AppliedTheme == Ui.ThemeMode.Dark ? Wpf.Ui.Appearance.ApplicationTheme.Dark : Wpf.Ui.Appearance.ApplicationTheme.Light;

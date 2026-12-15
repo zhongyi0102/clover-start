@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -35,6 +37,8 @@ namespace Clover
             public string Aumid;
             /// <summary>启动路径：shell:AppsFolder\&lt;AUMID&gt;</summary>
             public string LaunchPath;
+            internal string TargetPath, Arguments, WorkingDirectory;
+            internal bool HasActionEvidence;
 
             /// <summary>
             /// 是不是**真正的商店应用**（MSIX / UWP 包）。
@@ -59,6 +63,8 @@ namespace Clover
         /// <summary>扫描统计。</summary>
         public class Stats
         {
+            internal bool Unavailable;
+            internal int Unreadable;
             public int Enumerated;          // shell:AppsFolder 总项数
             public int SkippedTraditional;  // 传统应用（Path 是文件路径）
             public int SkippedNoName;       // 没显示名
@@ -104,6 +110,7 @@ namespace Clover
                 try { result = ScanCore(stats); }
                 catch (Exception ex)
                 {
+                    stats.Unavailable = true;
                     Log.Hook(ex, "扫描商店应用");
                     result = new List<Entry>();
                 }
@@ -116,12 +123,14 @@ namespace Clover
                 t.Start();
                 if (!t.Join(TimeoutMs))
                 {
+                    stats.Unavailable = true;
                     Log.Warn("商店应用扫描超时（" + TimeoutMs + "ms），返回空列表");
                     return new List<Entry>();
                 }
             }
             catch (Exception ex)
             {
+                stats.Unavailable = true;
                 Log.Hook(ex, "启动商店扫描线程");
                 return new List<Entry>();
             }
@@ -140,29 +149,31 @@ namespace Clover
             Type shellType = Type.GetTypeFromProgID("Shell.Application");
             if (shellType == null)
             {
+                stats.Unavailable = true;
                 Log.Warn("找不到 Shell.Application（ProgID 不可用），跳过商店应用扫描");
                 return list;
             }
 
             object shell = Activator.CreateInstance(shellType);
-            if (shell == null) return list;
+            if (shell == null) { stats.Unavailable = true; return list; }
 
             object ns = shellType.InvokeMember("Namespace", BindingFlags.InvokeMethod, null, shell,
                 new object[] { "shell:AppsFolder" });
             if (ns == null)
             {
+                stats.Unavailable = true;
                 Log.Warn("Shell.Application.Namespace(\"shell:AppsFolder\") 返回 null");
                 return list;
             }
 
             Type nsType = ns.GetType();
             object items = nsType.InvokeMember("Items", BindingFlags.InvokeMethod, null, ns, null);
-            if (items == null) return list;
+            if (items == null) { stats.Unavailable = true; return list; }
 
             Type itemsType = items.GetType();
             int count = 0;
             try { count = Convert.ToInt32(itemsType.InvokeMember("Count", BindingFlags.GetProperty, null, items, null)); }
-            catch (Exception ex) { Log.Warn("读 AppsFolder 项数失败: " + ex.Message); return list; }
+            catch (Exception ex) { stats.Unavailable = true; Log.Warn("读 AppsFolder 项数失败: " + ex.Message); return list; }
 
             stats.Enumerated = count;
 
@@ -172,15 +183,15 @@ namespace Clover
                 {
                     object item = itemsType.InvokeMember("Item", BindingFlags.InvokeMethod, null, items,
                         new object[] { i });
-                    if (item == null) continue;
+                    if (item == null) { stats.Unreadable++; continue; }
 
                     Type it = item.GetType();
                     string name = "";
                     string path = "";
                     try { name = Convert.ToString(it.InvokeMember("Name", BindingFlags.GetProperty, null, item, null)); }
-                    catch { }
+                    catch { stats.Unreadable++; }
                     try { path = Convert.ToString(it.InvokeMember("Path", BindingFlags.GetProperty, null, item, null)); }
-                    catch { }
+                    catch { stats.Unreadable++; }
 
                     if (string.IsNullOrWhiteSpace(name)) { stats.SkippedNoName++; continue; }
                     name = name.Trim();
@@ -286,10 +297,18 @@ namespace Clover
                     e.PackageFamilyName = pfn ?? "";
                     e.IsRealStore = !string.IsNullOrEmpty(pfn) || LooksLikePackageAumid(path);
 
+                    if (!e.IsRealStore)
+                    {
+                        e.TargetPath = ReadStringProperty(it, item, "System.Link.TargetParsingPath");
+                        e.Arguments = ReadStringProperty(it, item, "System.Link.Arguments");
+                        e.WorkingDirectory = ReadStringProperty(it, item, "System.Link.WorkingDirectory");
+                        e.HasActionEvidence = !string.IsNullOrEmpty(e.TargetPath);
+                    }
                     list.Add(e);
                 }
                 catch (Exception ex)
                 {
+                    stats.Unreadable++;
                     // 单项失败不影响整体
                     Log.Warn("读 AppsFolder 第 " + i + " 项失败: " + ex.Message);
                 }
@@ -332,15 +351,41 @@ namespace Clover
         ///   Microsoft.Windows.ControlPanel           → ""（空）
         /// </summary>
         static string TryGetPackageFamilyName(Type itemType, object item)
+        { return ReadStringProperty(itemType, item, "System.AppUserModel.PackageFamilyName"); }
+
+        static string ReadStringProperty(Type itemType, object item, string property)
         {
             try
             {
                 object v = itemType.InvokeMember("ExtendedProperty", BindingFlags.InvokeMethod,
-                    null, item, new object[] { "System.AppUserModel.PackageFamilyName" });
+                    null, item, new object[] { property });
                 string s = v as string;
                 return string.IsNullOrWhiteSpace(s) ? null : s.Trim();
             }
             catch { return null; }
+        }
+
+        internal static string ReadShortcutAppId(string path)
+        {
+            object shell = null, folder = null, item = null;
+            try
+            {
+                if (!File.Exists(path)) return null;
+                var type = Type.GetTypeFromProgID("Shell.Application");
+                if (type == null) return null;
+                shell = Activator.CreateInstance(type);
+                folder = type.InvokeMember("Namespace", BindingFlags.InvokeMethod, null, shell, new object[] { Path.GetDirectoryName(path) });
+                if (folder == null) return null;
+                item = folder.GetType().InvokeMember("ParseName", BindingFlags.InvokeMethod, null, folder, new object[] { Path.GetFileName(path) });
+                return item == null ? null : ReadStringProperty(item.GetType(), item, "System.AppUserModel.ID");
+            }
+            catch { return null; }
+            finally
+            {
+                if (item != null && Marshal.IsComObject(item)) Marshal.ReleaseComObject(item);
+                if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
+                if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
+            }
         }
 
         /// <summary>
@@ -415,6 +460,12 @@ namespace Clover
                     m["aumid"] = e.Aumid;
                     m["launchPath"] = e.LaunchPath;
                     m["isRealStore"] = e.IsRealStore;
+                    if (e.HasActionEvidence)
+                    {
+                        m["targetPath"] = e.TargetPath;
+                        m["arguments"] = e.Arguments ?? "";
+                        if (!string.IsNullOrEmpty(e.WorkingDirectory)) m["workingDirectory"] = e.WorkingDirectory;
+                    }
                     if (!string.IsNullOrEmpty(e.PackageFamilyName))
                         m["packageFamilyName"] = e.PackageFamilyName;
                     arr.Add(m);

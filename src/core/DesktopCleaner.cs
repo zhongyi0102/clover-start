@@ -378,7 +378,7 @@ namespace Clover
             {
                 try
                 {
-                    if (!ProcessOne(path, removedOk)) continue;
+                    if (DeskStorage.IsOneDrivePath(path) || !ProcessOne(path, removedOk)) continue;
                 }
                 catch (Exception ex)
                 {
@@ -425,6 +425,7 @@ namespace Clover
                 if (settings.DesktopOperationsSuspended || DeskMigrationJournal.IsPending(settings.BaseDirectory)) return false;
                 if (FileOperationLifetime.CancellationRequested) return false;
                 if (!File.Exists(path)) return false;
+                if (DeskStorage.SourceIssue(File.GetAttributes(path)) != null) return false;
                 if (!IsTargetExt(path)) return false;
                 if (IsTempFile(path)) return false;
                 if (IsExempt(path)) return false;

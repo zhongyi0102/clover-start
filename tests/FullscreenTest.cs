@@ -219,6 +219,12 @@ namespace Clover
                 return;
             }
 
+            var secondary = new Native.RECT { Left = -1600, Top = -200, Right = 0, Bottom = 800 };
+            var primaryOverlay = new Native.RECT { Left = 0, Top = 970, Right = 48, Bottom = 1020 };
+            var secondaryOverlay = new Native.RECT { Left = -1600, Top = 750, Right = -1552, Bottom = 800 };
+            Check(FullscreenWatch.CoversOverlay(secondary, secondaryOverlay) && !FullscreenWatch.CoversOverlay(secondary, primaryOverlay),
+                "负坐标副屏上的全屏只遮挡副屏悬浮入口");
+
             // 使用自己的非全屏基线窗口，避免用户当前全屏应用影响测试断言。
             System.Windows.Window baseline = new System.Windows.Window {
                 Title = "Clover fullscreen test baseline", Width = 480, Height = 320,

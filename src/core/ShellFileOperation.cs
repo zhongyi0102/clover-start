@@ -36,11 +36,11 @@ namespace Clover
         }
 
         internal static RecycleBatch Recycle(List<string> paths, IntPtr owner,
-            bool showElevationPrompt)
+            bool showElevationPrompt, bool requireRecycle = false)
         {
             RecycleBatch batch = new RecycleBatch();
             if (paths == null || paths.Count == 0) return batch;
-            RunSta(delegate { RecycleSta(paths, owner, batch, showElevationPrompt); }, batch);
+            RunSta(delegate { RecycleSta(paths, owner, batch, showElevationPrompt, requireRecycle); }, batch);
             return batch;
         }
 
@@ -52,7 +52,7 @@ namespace Clover
         }
 
         static void RecycleSta(List<string> paths, IntPtr owner, RecycleBatch batch,
-            bool showElevationPrompt)
+            bool showElevationPrompt, bool requireRecycle)
         {
             IFileOperation operation = null;
             List<IShellItem> shellItems = new List<IShellItem>();
@@ -76,7 +76,7 @@ namespace Clover
 
                 foreach (string path in paths)
                 {
-                    DeleteSink sink = new DeleteSink(path);
+                    DeleteSink sink = new DeleteSink(path, requireRecycle);
                     sinks.Add(sink);
                     IShellItem item;
                     hr = SHCreateItemFromParsingName(path, IntPtr.Zero, ref IID_IShellItem, out item);
@@ -120,6 +120,12 @@ namespace Clover
             List<string> receiptFallback = new List<string>();
             foreach (DeleteSink sink in sinks)
             {
+                if (sink.RejectedPermanentDelete)
+                {
+                    batch.Items.Add(new FileOps.ItemResult { Path = sink.Path, Outcome = FileOps.ItemOutcome.Canceled,
+                        Message = "Windows 未将此项标记为回收，已取消。" });
+                    continue;
+                }
                 if (sink.QueueHResult != 0)
                 {
                     batch.Items.Add(Failure(sink.Path, sink.QueueHResult, false));
@@ -321,14 +327,18 @@ namespace Clover
         sealed class DeleteSink : ProgressSinkBase
         {
             internal readonly string Path;
+            readonly bool requireRecycle;
+            internal bool RejectedPermanentDelete;
             internal int QueueHResult;
             internal int DeleteHResult;
             internal bool Called;
             internal string RecycledPath;
 
-            internal DeleteSink(string path) { Path = path; }
+            internal DeleteSink(string path, bool requireRecycle) { Path = path; this.requireRecycle = requireRecycle; }
             public override int PreDeleteItem(uint flags, IShellItem item)
             {
+                if (requireRecycle && (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) == 0)
+                { RejectedPermanentDelete = true; return E_CANCEL; }
                 return FileOps.CancellationRequested ? E_CANCEL : S_OK;
             }
             public override int PostDeleteItem(uint flags, IShellItem item, int deleteResult, IShellItem newlyCreated)
@@ -450,6 +460,7 @@ namespace Clover
         const uint FOF_WANTNUKEWARNING = 0x4000;
         const uint FOFX_SHOWELEVATIONPROMPT = 0x00040000;
         const uint FOFX_RECYCLEONDELETE = 0x00080000;
+        const uint TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x80;
         const uint SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
         const uint SIGDN_FILESYSPATH = 0x80058000;
     }

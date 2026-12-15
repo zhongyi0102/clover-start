@@ -54,7 +54,7 @@ $files = @($programFiles | ForEach-Object {
     Set-Content -LiteralPath (Join-Path $staging 'release-manifest.json') -Encoding UTF8
 Copy-Item -LiteralPath $evidence -Destination (Join-Path $staging 'test-summary.json')
 # These are generated package artifacts, not workspace source edits.
-[IO.File]::WriteAllText((Join-Path $staging 'Launch.bat'), "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"app\CloverStart.exe`"`r`n", [Text.Encoding]::ASCII)
+[IO.File]::WriteAllText((Join-Path $staging 'Launch.bat'), "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"app\CloverStart.exe`" --show --add-start-menu`r`n", [Text.Encoding]::ASCII)
 [IO.File]::WriteAllText((Join-Path $staging 'Enable-autostart.bat'), "@echo off`r`ncd /d `"%~dp0`"`r`n`"app\CloverStart.exe`" --enable-autostart`r`nif errorlevel 1 pause`r`n", [Text.Encoding]::ASCII)
 Copy-Item -LiteralPath (Join-Path $root 'docs\UPGRADE.md') -Destination (Join-Path $staging 'UPGRADE.md')
 $backupSuffix = '.previous-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N')

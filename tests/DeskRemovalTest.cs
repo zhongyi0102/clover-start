@@ -156,26 +156,24 @@ namespace Clover
         {
             Console.WriteLine("--- 4. 放回桌面 ---");
 
-            // 注意：MoveToDesktop 内部用真实桌面路径，这里只验证「空目录」和「不存在」两种情况，
-            // 避免往用户桌面写测试文件。
             string d = NewDir("mv");
+            string desktop = NewDir("desktop");
             try
             {
-                // 空目录 → 不报错、不移动、文件夹保留（因为没有文件可移，但也不会删）
-                DeskRemoval.Result r1 = DeskRemoval.MoveToDesktop(d);
+                DeskRemoval.Result r1 = DeskRemoval.MoveToDesktop(d, desktop);
                 Check(r1.AllOk, "★空目录不报错");
                 Check(r1.Moved == 0, "空目录移动 0 项", Convert.ToString(r1.Moved));
 
                 // 不存在的目录
-                DeskRemoval.Result r2 = DeskRemoval.MoveToDesktop(Path.Combine(d, "nope"));
-                Check(r2.AllOk, "不存在的目录不报错");
+                DeskRemoval.Result r2 = DeskRemoval.MoveToDesktop(Path.Combine(d, "nope"), desktop);
+                Check(!r2.AllOk, "不存在的收纳报告不可用，不能按空目录处理");
                 Check(r2.Moved == 0, "移动 0 项");
 
                 // null / 空
-                Check(DeskRemoval.MoveToDesktop(null).Moved == 0, "null → 0 项");
-                Check(DeskRemoval.MoveToDesktop("").Moved == 0, "空 → 0 项");
+                Check(DeskRemoval.MoveToDesktop(null, desktop).Moved == 0, "null → 0 项");
+                Check(DeskRemoval.MoveToDesktop("", desktop).Moved == 0, "空 → 0 项");
             }
-            finally { Clean(d); }
+            finally { Clean(d); Clean(desktop); }
 
             Console.WriteLine();
         }

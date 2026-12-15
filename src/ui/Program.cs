@@ -49,6 +49,8 @@ namespace Clover
             bool resetKeepConfig = false;
             bool enableAutostart = false;
             bool disableAutostart = false;
+            bool startMenuEntry = false;
+            bool showRestoreResult = false;
             bool guard = false;
             int guardPid = 0;
             string guardBaseDir = null;
@@ -66,6 +68,8 @@ namespace Clover
                 else if (string.Compare(a, "--keep-config", true) == 0) resetKeepConfig = true;
                 else if (string.Compare(a, "--enable-autostart", true) == 0) enableAutostart = true;
                 else if (string.Compare(a, "--disable-autostart", true) == 0) disableAutostart = true;
+                else if (string.Compare(a, "--add-start-menu", true) == 0) startMenuEntry = true;
+                else if (a == "--profile-restore-result") showRestoreResult = true;
                 else if (string.Compare(a, "--guard", true) == 0)
                 {
                     guard = true;
@@ -103,6 +107,17 @@ namespace Clover
             Settings.Warn = delegate(string msg) { ErrorLog.Warn(msg); };
             CategoryOverrides.Warn = delegate(string msg) { ErrorLog.Warn(msg); };
             JsonIO.Warn = delegate(string msg) { ErrorLog.Warn(msg); };
+
+            if (startMenuEntry)
+            {
+                try { PanelStartShortcut.Install(typeof(Program).Assembly.Location); }
+                catch (Exception ex)
+                {
+                    if (!show) Environment.ExitCode = 1;
+                    else MessageBox.Show("未能添加开始菜单入口：" + ex.GetBaseException().Message, "归位");
+                }
+                if (!show) return;
+            }
 
             // ---------- 只切换开机自启然后退出（安装/维护脚本用） ----------
             // 放在单实例锁之前：程序已经运行时，维护命令也必须能完成，不能被
@@ -227,9 +242,17 @@ namespace Clover
                 CrashGuard.BeginRun();
 
                 // ---------- 3) 崩溃循环保护 ----------
-                Settings settings = Settings.Load(baseDir);
                 string migrationRecovery = DeskMigrationJournal.Recover(baseDir);
                 if (migrationRecovery != null) ErrorLog.Warn(migrationRecovery);
+                if (ProfileBackup.HasPending(baseDir))
+                {
+                    string restoredProfile;
+                    try { restoredProfile = ProfileBackup.ApplyQueued(baseDir); }
+                    catch (Exception ex) { restoredProfile = "备份尚未恢复：" + ex.Message; }
+                    if (restoredProfile != null && restoredProfile.StartsWith("备份尚未恢复", StringComparison.Ordinal))
+                    { ProfileBackup.RecordIssue(baseDir, restoredProfile); ErrorLog.Warn(restoredProfile); }
+                }
+                Settings settings = Settings.Load(baseDir);
                 bool safeMode = migrationRecovery != null || forceSafeMode || settings.SafeMode || CrashGuard.ShouldEnterSafeMode(baseDir, forceSafeMode);
                 if (safeMode)
                 {
@@ -399,7 +422,8 @@ namespace Clover
                 startupWatch.Stop();
                 ErrorLog.Log(AppBrand.Text("启动就绪：四叶草按钮已显示，用时 ")
                     + startupWatch.ElapsedMilliseconds + "ms；主面板将在首次打开时加载");
-                if (show) trigger.ShowPanel();
+                if (showRestoreResult) trigger.ShowRestoreSettings();
+                else if (show) trigger.ShowPanel();
 
                 app.Run();
             }
@@ -433,18 +457,20 @@ namespace Clover
                 if (exitEvent != null) exitEvent.Dispose();
                 try { instanceMutex.ReleaseMutex(); } catch { }
                 instanceMutex.Dispose();
-                if (ErrorLog.Recovery.RestartRequested && drained)
+                string restartArgs = ErrorLog.Recovery.RestartRequested ? "--safe-mode --show"
+                    : ProfileBackup.RestartRequested ? "--show --profile-restore-result" : null;
+                if (restartArgs != null && drained)
                 {
                     try
                     {
-                        Process.Start(new ProcessStartInfo(typeof(Program).Assembly.Location, "--safe-mode --show")
+                        Process.Start(new ProcessStartInfo(typeof(Program).Assembly.Location, restartArgs)
                         { UseShellExecute = false, WorkingDirectory = exeDir });
                     }
-                    catch (Exception ex) { ErrorLog.Hook(ex, "安全模式重启失败"); }
+                    catch (Exception ex) { ErrorLog.Hook(ex, "重新启动归位失败"); }
                 }
-                else if (ErrorLog.Recovery.RestartRequested)
+                else if (restartArgs != null)
                 {
-                    try { MessageBox.Show("文件操作尚未返回，已退出但未自动重启。请核对记录及文件位置后手动启动安全模式。", "未自动重启", MessageBoxButton.OK, MessageBoxImage.Warning); } catch { }
+                    try { MessageBox.Show("文件操作尚未返回，已退出但未自动重启。请核对记录和文件位置，再手动打开归位。", "未自动重启", MessageBoxButton.OK, MessageBoxImage.Warning); } catch { }
                 }
             }
         }

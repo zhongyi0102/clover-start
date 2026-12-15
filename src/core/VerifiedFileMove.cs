@@ -11,8 +11,9 @@ namespace Clover
     /// <summary>Same-volume rename first; cross-volume transfers hold source identities,
     /// compare SHA-256 and publish without replacement. Only held identities are removed.
     /// Directory cleanup is not recursive: new children always remain.</summary>
-    public static class VerifiedFileMove
+    public static partial class VerifiedFileMove
     {
+        internal const int MaxTreeEntries = 4096;
         public class Result
         {
             public bool Ok;
@@ -38,13 +39,21 @@ namespace Clover
         }
         public static Result Move(string source, string target) { return Transfer(source, target, true); }
         public static Result Copy(string source, string target) { return Transfer(source, target, false); }
-        internal static Result MoveDirectoryMatching(string source, string target, string fingerprint)
-        { return Transfer(source, target, true, fingerprint); }
+        internal static Result Move(string source, string target, Func<string> locationProblem)
+        { return Transfer(source, target, true, locationProblem: locationProblem); }
+        internal static Result Copy(string source, string target, Func<string> locationProblem)
+        { return Transfer(source, target, false, locationProblem: locationProblem); }
+        internal static Result CopyDirectoryMatching(string source, string target, string fingerprint, Func<string> locationProblem = null)
+        { return Transfer(source, target, false, fingerprint, locationProblem: locationProblem); }
+        internal static Result MoveDirectoryMatching(string source, string target, string fingerprint, Func<string> locationProblem = null)
+        { return Transfer(source, target, true, fingerprint, locationProblem: locationProblem); }
         public static Result MoveMatching(string source, string target, string identity, string fingerprint)
+        { return MoveMatching(source, target, identity, fingerprint, null); }
+        internal static Result MoveMatching(string source, string target, string identity, string fingerprint, Func<string> locationProblem)
         {
             if (string.IsNullOrEmpty(identity) || string.IsNullOrEmpty(fingerprint))
                 return new Result { Target = target, Message = "旧记录缺少身份或内容凭证，请手动核对；未移动" };
-            return Transfer(source, target, true, fingerprint, identity);
+            return Transfer(source, target, true, fingerprint, identity, locationProblem);
         }
         static string Identity(ByHandle info)
         { return info.Volume + ":" + info.IndexHigh + ":" + info.IndexLow + ":" + info.Creation.dwHighDateTime + ":" + info.Creation.dwLowDateTime; }
@@ -63,24 +72,43 @@ namespace Clover
                 List<string> values = new List<string>();
                 foreach (Held dir in tree.Dirs) values.Add("D:" + dir.Relative);
                 foreach (Held file in tree.Files) values.Add("F:" + file.Relative + ":" + file.Hash);
+            return FingerprintValues(values);
+        }
+
+        static string FingerprintValues(List<string> values)
+        {
                 values.Sort(StringComparer.Ordinal);
                 using (SHA256 sha = SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", values.ToArray()))));
         }
-        static Result Transfer(string source, string target, bool move, string expectedFingerprint = null, string expectedIdentity = null)
+        static Result Transfer(string source, string target, bool move, string expectedFingerprint = null,
+            string expectedIdentity = null, Func<string> locationProblem = null)
         {
             Result result = new Result { Target = target ?? "" };
             FileOperationLifetime.Scope scope = null;
+            SafeFileHandle parentHandle = null;
             try
             {
                 scope = FileOperationLifetime.Enter((move ? "移动 " : "复制 ") + source + " → " + target);
                 string src = Path.GetFullPath(source), dst = Path.GetFullPath(target); result.Target = dst;
                 if (string.Equals(src.TrimEnd('\\'), dst.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) throw new IOException("源路径与目标路径相同");
                 if (dst.StartsWith(src.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) throw new IOException("目标位于源文件夹内部");
+                string parent = Path.GetDirectoryName(dst);
+                Action check = delegate
+                {
+                    CheckCanceled();
+                    if (locationProblem == null) return;
+                    string issue = locationProblem();
+                    if (issue != null) throw new IOException(issue);
+                    if (!Directory.Exists(parent)) throw new DirectoryNotFoundException("目标文件夹暂不可用，未创建替代目录：" + parent);
+                };
+                check();
                 ValidateAncestors(src); ValidateAncestors(dst);
                 if (Exists(dst)) throw new IOException("目标已存在，未覆盖：" + dst);
                 bool folder = Directory.Exists(src);
                 if (!folder && !File.Exists(src)) throw new FileNotFoundException("源项目已不存在", src);
-                Directory.CreateDirectory(Path.GetDirectoryName(dst)); CheckCanceled();
+                if (locationProblem == null) Directory.CreateDirectory(parent);
+                else parentHandle = Open(parent, false, true);
+                check();
                 if (move && !ForceCopyForTest && expectedFingerprint == null)
                 {
                     if (folder) CheckTreeLinks(src);
@@ -92,6 +120,9 @@ namespace Clover
                         ByHandle info;
                         if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
                         before = Identity(info);
+                        string issue = SourceIssue(info.Attributes);
+                        if (issue != null) throw new IOException(issue + "：" + src);
+                        check();
                         if (MoveFileEx(src, dst, 0))
                         {
                             result.Ok = result.TargetPublished = true;
@@ -112,8 +143,8 @@ namespace Clover
                     // Only ERROR_NOT_SAME_DEVICE allows copy. Access/lock/conflict failures never retry.
                     if (code != 17) throw new Win32Exception(code);
                 }
-                if (folder) TransferDirectory(src, dst, move, expectedFingerprint, expectedIdentity, result);
-                else TransferFile(src, dst, move, expectedFingerprint, expectedIdentity, result);
+                if (folder) TransferDirectory(src, dst, move, expectedFingerprint, expectedIdentity, result, check);
+                else TransferFile(src, dst, move, expectedFingerprint, expectedIdentity, result, check);
                 result.Ok = true; result.SourceStillExists = !move; return result;
             }
             catch (Exception ex)
@@ -123,9 +154,9 @@ namespace Clover
                 try { result.SourceStillExists = Exists(source); } catch { result.SourceStillExists = true; }
                 return result;
             }
-            finally { if (scope != null) scope.Dispose(); }
+            finally { if (parentHandle != null) parentHandle.Dispose(); if (scope != null) scope.Dispose(); }
         }
-        static void TransferFile(string src, string dst, bool move, string expectedFingerprint, string expectedIdentity, Result result)
+        static void TransferFile(string src, string dst, bool move, string expectedFingerprint, string expectedIdentity, Result result, Action check)
         {
             string temp = Temp(dst); bool published = false;
             try
@@ -137,13 +168,13 @@ namespace Clover
                     CopyLocked(source, temp); TestStage("copied", temp);
                     using (Held copied = HoldFile(temp, "", false)) Verify(source.Hash, copied.Hash);
                     string publishedIdentity = ReadIdentity(temp);
-                    CheckCanceled(); File.Move(temp, dst); published = result.TargetPublished = true;
+                    check(); File.Move(temp, dst); published = result.TargetPublished = true;
                     using (Held target = HoldFile(dst, "", false))
                     {
                         Verify(publishedIdentity, Identity(target));
                         Verify(source.Hash, target.Hash);
                         result.TargetVerified = true; result.Identity = Identity(target); result.Fingerprint = target.Hash;
-                        TestStage("published", dst); CheckCanceled();
+                        TestStage("published", dst); check();
                         if ((source.Info.Attributes & 1) != 0) File.SetAttributes(dst, File.GetAttributes(dst) | FileAttributes.ReadOnly);
                         if (move) DeleteHeld(source);
                     }
@@ -152,7 +183,7 @@ namespace Clover
             catch (Exception ex) { throw new IOException((published ? "目标已发布，源项目未全部移除，请核对两处；" : "未发布目标，源项目保留；") + ex.Message, ex); }
             finally { if (!published) CleanupTemp(temp); }
         }
-        static void TransferDirectory(string src, string dst, bool move, string expectedFingerprint, string expectedIdentity, Result result)
+        static void TransferDirectory(string src, string dst, bool move, string expectedFingerprint, string expectedIdentity, Result result, Action check)
         {
             string temp = Temp(dst); bool published = false;
             try
@@ -161,19 +192,19 @@ namespace Clover
                 {
                     if (expectedIdentity != null) Verify(expectedIdentity, Identity(source.Dirs[0]));
                     if (expectedFingerprint != null) Verify(expectedFingerprint, Fingerprint(source));
-                    Directory.CreateDirectory(temp);
-                    foreach (Held dir in source.Dirs) Directory.CreateDirectory(Path.Combine(temp, dir.Relative));
+                    check(); CreateNewDirectory(temp);
+                    foreach (Held dir in source.Dirs) if (dir.Relative.Length > 0) CreateNewDirectory(Path.Combine(temp, dir.Relative));
                     foreach (Held file in source.Files) { CheckCanceled(); CopyLocked(file, Path.Combine(temp, file.Relative)); }
                     TestStage("copied", temp);
                     using (Tree copied = HoldTree(temp, false)) VerifyTrees(source, copied);
                     string publishedIdentity = ReadIdentity(temp, true);
-                    CheckCanceled(); Directory.Move(temp, dst); published = result.TargetPublished = true;
+                    check(); Directory.Move(temp, dst); published = result.TargetPublished = true;
                     using (Tree target = HoldTree(dst, false))
                     {
                         Verify(publishedIdentity, Identity(target.Dirs[0]));
                         VerifyTrees(source, target);
                         result.TargetVerified = true; result.Identity = Identity(target.Dirs[0]); result.Fingerprint = Fingerprint(target);
-                        TestStage("published", dst); CheckCanceled();
+                        TestStage("published", dst); check();
                         foreach (Held file in source.Files)
                             if ((file.Info.Attributes & 1) != 0) File.SetAttributes(Path.Combine(dst, file.Relative), File.GetAttributes(Path.Combine(dst, file.Relative)) | FileAttributes.ReadOnly);
                         if (move)
@@ -188,6 +219,15 @@ namespace Clover
             catch (Exception ex) { throw new IOException((published ? "目标已发布，源目录可能仍有未移动内容，请核对两处；" : "未发布目标，源目录保留；") + ex.Message, ex); }
             finally { if (!published) CleanupTemp(temp); }
         }
+
+        internal static void CreateNewDirectory(string path)
+        {
+            if (!CreateDirectory(path, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        // Refuse placeholders even when a same-volume rename could move them without reading.
+    static string SourceIssue(uint attributes)
+        { return DeskStorage.SourceIssue((FileAttributes)attributes); }
         static Held HoldFile(string path, string relative, bool delete)
         {
             SafeFileHandle handle = Open(path, delete, false);
@@ -221,28 +261,37 @@ namespace Clover
                 while (paths.Count > 0)
                 {
                     CheckCanceled(); string relative = paths.Dequeue(), full = Path.Combine(root, relative);
+                    CheckTreeLimit(tree);
                     tree.Dirs.Add(new Held { Handle = Open(full, delete, true), Relative = relative });
                     CheckNamedStreams(full);
                     foreach (string dir in Directory.GetDirectories(full)) paths.Enqueue(Relative(root, dir));
                     foreach (string file in Directory.GetFiles(full))
                     {
-                        if (tree.Dirs.Count + tree.Files.Count >= 4096) throw new IOException("跨卷目录超过4096项，未移动；请分批处理");
+                        CheckTreeLimit(tree);
                         tree.Files.Add(HoldFile(file, Relative(root, file), delete));
                     }
-                    if (tree.Dirs.Count + tree.Files.Count >= 4096) throw new IOException("跨卷目录超过4096项，未移动；请分批处理");
                 }
                 return tree;
             }
             catch { tree.Dispose(); throw; }
         }
+        static void CheckTreeLimit(Tree tree)
+        {
+            if (tree.Dirs.Count + tree.Files.Count >= MaxTreeEntries)
+                throw new IOException("单次核对最多支持 " + MaxTreeEntries + " 个文件和文件夹（含根目录），请分批处理");
+        }
         static SafeFileHandle Open(string path, bool delete, bool directory)
         {
+            string issue = DeskStorage.SourceIssue(File.GetAttributes(path));
+            if (issue != null) throw new IOException(issue + "：" + path);
             SafeFileHandle handle = CreateFile(path, 0x80000000u | (delete ? 0x10000u : 0), directory ? 3u : 1u,
                 IntPtr.Zero, 3, 0x00200000u | (directory ? 0x02000000u : 0), IntPtr.Zero);
             if (handle.IsInvalid) { int code = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(code); }
             ByHandle info;
-            if (!GetFileInformationByHandle(handle, out info) || (info.Attributes & 0x400) != 0)
-            { handle.Dispose(); throw new IOException("项目是链接/联接或无法确认身份，未处理：" + path); }
+            if (!GetFileInformationByHandle(handle, out info))
+            { handle.Dispose(); throw new IOException("无法确认项目身份，未处理：" + path); }
+            issue = SourceIssue(info.Attributes);
+            if (issue != null) { handle.Dispose(); throw new IOException(issue + "：" + path); }
             return handle;
         }
         static void DeleteHeld(Held held)
@@ -287,7 +336,13 @@ namespace Clover
             string cursor = Path.GetFullPath(path);
             while (!string.IsNullOrEmpty(cursor))
             {
-                if (Exists(cursor) && (File.GetAttributes(cursor) & FileAttributes.ReparsePoint) != 0) throw new IOException("路径包含链接/联接，未处理：" + cursor);
+                try
+                {
+                    string issue = DeskStorage.SourceIssue(File.GetAttributes(cursor));
+                    if (issue != null) throw new IOException(issue + "：" + cursor);
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
                 cursor = Path.GetDirectoryName(cursor);
             }
         }
@@ -298,13 +353,20 @@ namespace Clover
             {
                 CheckCanceled(); string dir = dirs.Dequeue();
                 foreach (string path in Directory.GetFileSystemEntries(dir))
-                { FileAttributes a = File.GetAttributes(path); if ((a & FileAttributes.ReparsePoint) != 0) throw new IOException("目录包含链接/联接，未移动"); if ((a & FileAttributes.Directory) != 0) dirs.Enqueue(path); }
+                {
+                    FileAttributes a = File.GetAttributes(path);
+                    string issue = DeskStorage.SourceIssue(a);
+                    if (issue != null) throw new IOException(issue + "：" + path);
+                    if ((a & FileAttributes.Directory) != 0) dirs.Enqueue(path);
+                }
             }
         }
         static string Relative(string root, string path) { return path.Substring(root.TrimEnd('\\').Length + 1); }
         static bool Exists(string path) { return File.Exists(path) || Directory.Exists(path); }
         static string Temp(string dst) { return Path.Combine(Path.GetDirectoryName(dst), ".clover-move-" + Guid.NewGuid().ToString("N")); }
         static void CheckCanceled() { if (FileOperationLifetime.CancellationRequested) throw new OperationCanceledException("操作已停止，未处理项目保留原处"); }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateDirectory(string path, IntPtr attributes);
         static void CleanupTemp(string path)
         {
             try
@@ -317,7 +379,16 @@ namespace Clover
                 {
                     string dir = todo.Dequeue(); dirs.Add(dir);
                     foreach (string entry in Directory.GetFileSystemEntries(dir))
-                    { FileAttributes a = File.GetAttributes(entry); if ((a & FileAttributes.ReparsePoint) != 0) continue; if ((a & FileAttributes.Directory) != 0) todo.Enqueue(entry); else File.Delete(entry); }
+                    {
+                        FileAttributes a = File.GetAttributes(entry);
+                        if ((a & FileAttributes.ReparsePoint) != 0) continue;
+                        if ((a & FileAttributes.Directory) != 0) todo.Enqueue(entry);
+                        else
+                        {
+                            if ((a & FileAttributes.ReadOnly) != 0) File.SetAttributes(entry, a & ~FileAttributes.ReadOnly);
+                            File.Delete(entry);
+                        }
+                    }
                 }
                 for (int i = dirs.Count - 1; i >= 0; i--) Directory.Delete(dirs[i], false);
             }

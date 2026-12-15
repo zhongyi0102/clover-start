@@ -47,7 +47,7 @@ namespace Clover
             string action = LaunchEntries.IsCustom(selected) ? null : ShortcutResolver.ResolveDedupKey(selected.Path);
             // Resolve a custom action back to its owner, never to the tool it runs.
             var sources = (apps ?? new List<AppItem>()).Where(a => a != null && !LaunchEntries.IsCustom(a)
-                && !string.IsNullOrEmpty(group) && LaunchEntries.Group(a) == group
+                && !string.IsNullOrEmpty(group) && (LaunchEntries.IsCustom(selected) ? LaunchEntries.IsOwner(a, group) : LaunchEntries.Group(a) == group)
                 && (LaunchEntries.IsCustom(selected) || a.Path == selected.Path
                     || !string.IsNullOrEmpty(action) && ShortcutResolver.ResolveDedupKey(a.Path) == action)).ToList();
             if (!LaunchEntries.IsCustom(selected) && !sources.Contains(selected)) sources.Insert(0, selected);
@@ -68,22 +68,32 @@ namespace Clover
             foreach (AppItem app in apps)
             {
                 app.DisplayQualifier = ""; app.HasCompanionCandidate = false;
-                app.PanelSuppressed = suppressed.Contains(AppPaths.Normalize(app.Path));
+                app.PanelSuppressed = suppressed.Contains(AppPaths.Normalize(app.Path)) || app.AliasPaths.Any(alias => suppressed.Contains(AppPaths.Normalize(alias)));
                 app.Hidden |= app.PanelSuppressed;
                 if (LaunchEntries.IsCustom(app)) continue;
-                if (string.IsNullOrEmpty(app.Version))
-                    try { app.Version = FileVersionInfo.GetVersionInfo(LaunchEntries.Target(app)).FileVersion; } catch { }
+                app.Version = AppDedup.KnownVersion(app.Version);
+                if (app.Version.Length == 0)
+                {
+                    try
+                    {
+                        var version = FileVersionInfo.GetVersionInfo(LaunchEntries.ApplicationTarget(app));
+                        app.Version = AppDedup.KnownVersion(version.FileVersion);
+                        if (app.Version.Length == 0) app.Version = AppDedup.KnownVersion(version.ProductVersion);
+                    }
+                    catch { }
+                }
             }
             foreach (AppItem app in apps)
             {
                 if (LaunchEntries.IsCustom(app)) continue;
                 var alternatives = Alternatives(apps, app);
-                if (alternatives.Select(LaunchEntries.Target).Select(AppPaths.Normalize).Distinct().Count() > 1)
+                if (alternatives.Contains(app) && alternatives.Select(LaunchEntries.Group).Distinct().Count() > 1)
                 {
                     string version = app.Version;
-                    app.DisplayQualifier = string.IsNullOrWhiteSpace(version) ? Path.GetFileName(Path.GetDirectoryName(LaunchEntries.Target(app))) : version;
-                    if (string.IsNullOrWhiteSpace(version) || alternatives.Any(other => other != app && (other.Version ?? "") == version))
-                        app.DisplayQualifier += " · " + LaunchEntries.Target(app);
+                    string target = LaunchEntries.ApplicationTarget(app);
+                    app.DisplayQualifier = version.Length == 0 ? Path.GetFileName(Path.GetDirectoryName(target)) : version;
+                    if (version.Length == 0 || alternatives.Any(other => LaunchEntries.Group(other) != LaunchEntries.Group(app) && other.Version == version))
+                        app.DisplayQualifier += " · " + target;
                 }
                 try { app.HasCompanionCandidate = LaunchEntries.Discover(app).Any(c => c.SuggestOnTile); }
                 catch (Exception ex) { Log.Warn("配套入口发现未完成：" + ex.Message); }

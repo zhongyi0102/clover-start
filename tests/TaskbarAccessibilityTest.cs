@@ -7,6 +7,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -51,6 +52,42 @@ namespace Clover
                     "快捷键成功状态可读");
                 Check(TriggerWindow.FormatHotkeyStatus(false, 1409).Contains("其他程序占用"),
                     "快捷键冲突状态包含明确原因");
+
+                uint mods, key;
+                Check(PanelHotkey.Parse(" alt + Ctrl + 空格 ", out mods, out key) && PanelHotkey.Canonical(mods, key) == PanelHotkey.Default
+                    && !PanelHotkey.Parse("Ctrl+Ctrl+A", out mods, out key) && !PanelHotkey.Parse("Shift+F12", out mods, out key), "快捷键规范化并拒绝重复修饰键和系统保留键");
+                new WindowInteropHelper(trigger).EnsureHandle();
+                using (var blocker = new HwndSource(new HwndSourceParameters("归位快捷键测试") { Width = 1, Height = 1 }))
+                {
+                    const uint combinations = 7;
+                    uint blockedKey = 0;
+                    try
+                    {
+                        for (uint candidate = 0x70; candidate <= 0x7a; candidate++)
+                            if (Native.RegisterHotKey(blocker.Handle, 99, combinations | Native.MOD_NOREPEAT, candidate)) { blockedKey = candidate; break; }
+                        Check(blockedKey != 0, "隔离窗口占用一个测试快捷键");
+                        if (blockedKey != 0)
+                        {
+                            string original = null;
+                            for (uint candidate = 0x70; candidate <= 0x7a; candidate++)
+                            {
+                                if (candidate == blockedKey) continue;
+                                string binding = PanelHotkey.Canonical(combinations, candidate);
+                                if (trigger.SetPanelShortcut(binding) == null) { original = binding; break; }
+                            }
+                            string conflict = trigger.SetPanelShortcut(PanelHotkey.Canonical(combinations, blockedKey));
+                            Check(original != null && conflict != null && conflict.Contains("占用") && Settings.Load(root).PanelShortcut == original
+                                && trigger.HotkeyStatus == TriggerWindow.FormatHotkeyStatus(true, 0, original), "冲突保留旧快捷键的注册状态及已保存设置");
+                            if (original != null && PanelHotkey.Parse(original, out mods, out key))
+                            {
+                                bool stolen = Native.RegisterHotKey(blocker.Handle, 98, mods | Native.MOD_NOREPEAT, key);
+                                if (stolen) Native.UnregisterHotKey(blocker.Handle, 98);
+                                Check(!stolen, "冲突后旧快捷键仍由归位持有");
+                            }
+                        }
+                    }
+                    finally { if (blockedKey != 0) Native.UnregisterHotKey(blocker.Handle, 99); }
+                }
 
                 Button button = trigger.TestRootButton;
                 Check(button != null, "交互根节点存在");

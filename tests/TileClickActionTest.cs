@@ -194,8 +194,20 @@ namespace Clover
             }
 
             int start = src.IndexOf("Border MakeTile(AppItem a, int generation)");
-            int end = start < 0 ? -1 : src.IndexOf("void BeginDragVisual", start);
-            string body = start >= 0 && end > start ? src.Substring(start, end - start) : "";
+            string body = "";
+            if (start >= 0)
+            {
+                int brace = src.IndexOf('{', start);
+                if (brace >= 0)
+                {
+                    int depth = 0;
+                    for (int i = brace; i < src.Length; i++)
+                    {
+                        if (src[i] == '{') depth++;
+                        else if (src[i] == '}') { depth--; if (depth == 0) { body = src.Substring(start, i - start + 1); break; } }
+                    }
+                }
+            }
 
             Check(body.Length > 0, "找到 MakeTile 函数体");
 
@@ -259,17 +271,9 @@ namespace Clover
                         string nav = Path.Combine(ui, "PanelWindow.Nav.cs");
                         if (File.Exists(nav))
                         {
-                            string[] files = new string[] {
-                                "PanelWindow.Nav.cs", "PanelWindow.Search.cs",
-                                "PanelWindow.Tiles.cs", "PanelWindow.TileDrag.cs",
-                                "PanelWindow.Desks.cs"
-                            };
                             List<string> chunks = new List<string>();
-                            foreach (string file in files)
-                            {
-                                string p = Path.Combine(ui, file);
-                                if (File.Exists(p)) chunks.Add(File.ReadAllText(p));
-                            }
+                            foreach (string p in Directory.GetFiles(ui, "PanelWindow*.cs"))
+                                chunks.Add(File.ReadAllText(p));
                             return string.Join("\n", chunks.ToArray());
                         }
                         DirectoryInfo parent = Directory.GetParent(d);

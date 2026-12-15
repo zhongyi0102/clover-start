@@ -51,22 +51,20 @@ namespace Clover
         /// 返回详细结果，调用方据此决定是否删除标签记录。
         /// </summary>
         public static Result MoveToDesktop(string deskFolder)
+        { return MoveToDesktop(deskFolder, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolderOption.DoNotVerify)); }
+
+        internal static Result MoveToDesktop(string deskFolder, string desktop, string sourceVolume = null)
         {
             Result r = new Result();
             FileOperationLifetime.Scope scope = null;
             try
             {
                 scope = FileOperationLifetime.Enter("放回并移除收纳目录 " + deskFolder);
-                if (string.IsNullOrEmpty(deskFolder)) return r;
-                if (!Directory.Exists(deskFolder)) return r;
-
-                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (string.IsNullOrEmpty(desktop))
-                {
-                    r.Failed.Add("(桌面)");
-                    r.Reasons.Add("取不到真实桌面路径");
-                    return r;
-                }
+                string volume = DeskStorage.Volume(deskFolder), desktopVolume = DeskStorage.Volume(desktop);
+                sourceVolume = string.IsNullOrEmpty(sourceVolume) ? volume : sourceVolume;
+                Func<string> guard = () => DeskStorage.Problem(deskFolder, sourceVolume) ?? DeskStorage.Problem(desktop, desktopVolume);
+                string issue = guard();
+                if (issue != null) throw new IOException(issue);
 
                 // ---- 逐个搬 ----
                 List<string> files = new List<string>(Directory.GetFiles(deskFolder));
@@ -75,14 +73,15 @@ namespace Clover
                 files.Sort(StringComparer.OrdinalIgnoreCase);
                 dirs.Sort(StringComparer.OrdinalIgnoreCase);
 
-                foreach (string f in files) MoveOne(f, desktop, r, false);
-                foreach (string d in dirs) MoveOne(d, desktop, r, true);
+                foreach (string f in files) MoveOne(f, desktop, r, false, guard);
+                foreach (string d in dirs) MoveOne(d, desktop, r, true, guard);
 
                 // ---- 全成功才删空文件夹 ----
                 if (r.AllOk && !FileOperationLifetime.CancellationRequested)
                 {
                     try
                     {
+                        DeskStorage.RequireDirectory(deskFolder, sourceVolume);
                         // 只删空目录：万一有残留（比如刚被别的程序写进文件）就不删
                         if (Directory.Exists(deskFolder))
                         {
@@ -112,14 +111,14 @@ namespace Clover
         }
 
         /// <summary>搬一个文件或文件夹，冲突时自动改名。</summary>
-        static void MoveOne(string source, string desktop, Result r, bool isFolder)
+        static void MoveOne(string source, string desktop, Result r, bool isFolder, Func<string> guard)
         {
             try
             {
                 string name = Path.GetFileName(source);
                 string target = MakeUniqueTarget(desktop, name, isFolder);
 
-                VerifiedFileMove.Result moved = VerifiedFileMove.Move(source, target);
+                VerifiedFileMove.Result moved = VerifiedFileMove.Move(source, target, guard);
                 if (!moved.Ok) throw new IOException(moved.Message);
 
                 r.Moved++;

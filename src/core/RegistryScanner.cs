@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 
 namespace Clover
@@ -34,6 +36,83 @@ namespace Clover
     /// </summary>
     static class RegistryScanner
     {
+        internal sealed class Installation
+        {
+            internal string Key, Scope, View, PackageFullName, InstallSource, LocalPackage, PackageFileName;
+            internal bool Msi, Component;
+            internal Entry Metadata;
+        }
+
+        // Inventory needs the registration itself, including entries the launcher filters
+        // or deduplicates. It never uses the launcher's guessed executable as identity.
+        internal static List<Installation> ReadInstallations(Action<string> warning)
+        {
+            var result = new List<Installation>();
+            var views = Environment.Is64BitOperatingSystem
+                ? new[] { RegistryView.Registry64, RegistryView.Registry32 }
+                : new[] { RegistryView.Registry32 };
+            foreach (RegistryHive hive in new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
+            foreach (RegistryView view in views)
+            {
+                string scope = hive == RegistryHive.LocalMachine ? "所有用户／机器级" : "当前用户";
+                string bits = view == RegistryView.Registry64 ? "64 位" : "32 位";
+                string source = "Windows 安装登记（" + scope + "，" + bits + "）";
+                try
+                {
+                    using (RegistryKey root = RegistryKey.OpenBaseKey(hive, view))
+                    using (RegistryKey registrations = root.OpenSubKey(UninstallPaths[0]))
+                    {
+                        if (registrations == null) continue;
+                        foreach (string name in registrations.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey sub = registrations.OpenSubKey(name))
+                                {
+                                    if (sub == null) { warning(source); continue; }
+                                    string displayName = ReadValue(sub, "DisplayName");
+                                    if (displayName.Length == 0) continue;
+                                    var record = new Installation
+                                    {
+                                        Key = name, Scope = scope, View = bits,
+                                        Msi = ReadValue(sub, "WindowsInstaller") == "1",
+                                        PackageFullName = ReadValue(sub, "PackageFullName"),
+                                        InstallSource = ReadValue(sub, "InstallSource"),
+                                        LocalPackage = ReadValue(sub, "LocalPackage"),
+                                        PackageFileName = ReadValue(sub, "PackageName"),
+                                        Component = ReadValue(sub, "SystemComponent") == "1" || sub.GetValue("ParentKeyName") != null
+                                            || (displayName.Length > 2 && displayName.StartsWith("KB", StringComparison.OrdinalIgnoreCase) && char.IsDigit(displayName[2])),
+                                        Metadata = ReadRegistration(sub, displayName),
+                                    };
+                                    ReadMsiMedia(record);
+                                    result.Add(record);
+                                }
+                            }
+                            catch (Exception ex) { warning(source); Log.Hook(ex, "读取软件安装记录"); }
+                        }
+                    }
+                }
+                catch (Exception ex) { warning(source); Log.Hook(ex, "读取软件安装登记"); }
+            }
+            return result;
+        }
+
+        static Entry ReadRegistration(RegistryKey sub, string displayName, bool strict = true)
+        {
+            Func<RegistryKey, string, string> read = strict ? (Func<RegistryKey, string, string>)ReadValue : GetStr;
+            return new Entry
+            {
+                DisplayName = displayName, Version = read(sub, "DisplayVersion"), Publisher = read(sub, "Publisher"),
+                InstallDate = read(sub, "InstallDate"), InstallLocation = read(sub, "InstallLocation"),
+                DisplayIcon = read(sub, "DisplayIcon"), UninstallString = read(sub, "UninstallString"),
+            };
+        }
+
+        internal static string RegisteredIconExecutable(Entry entry)
+        {
+            return CleanIconPath(entry.DisplayIcon);
+        }
+
         /// <summary>一条注册表条目的扫描结果（含统计用信息）。</summary>
         public class Entry
         {
@@ -99,6 +178,49 @@ namespace Clover
             @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
             @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"   // HKCU 用同一路径
         };
+
+        internal static string RegistrationPath(Installation record)
+        {
+            return (record.Scope == "当前用户" ? "HKEY_CURRENT_USER" : "HKEY_LOCAL_MACHINE") + "\\" + UninstallPaths[0] + "\\" + record.Key;
+        }
+
+        // Query Windows Installer metadata directly; a product query does not run or repair it.
+        [DllImport("msi.dll", CharSet = CharSet.Unicode, EntryPoint = "MsiGetProductInfoExW")]
+        static extern uint MsiGetProductInfoEx(string product, string sid, uint context, string property, StringBuilder value, ref uint length);
+
+        internal static string MsiProperty(string product, uint context, string property)
+        {
+            uint length = 260;
+            var value = new StringBuilder((int)length);
+            uint result = MsiGetProductInfoEx(product, null, context, property, value, ref length);
+            if (result == 234 && length < 32768)
+            {
+                length++;
+                value = new StringBuilder((int)length);
+                result = MsiGetProductInfoEx(product, null, context, property, value, ref length);
+            }
+            return result == 0 ? value.ToString() : "";
+        }
+
+        static void ReadMsiMedia(Installation record)
+        {
+            Guid id;
+            if (!record.Msi || !Guid.TryParse(record.Key, out id)) return;
+            string product = id.ToString("B").ToUpperInvariant();
+            // The uninstall hive distinguishes machine deployments from this user's registrations.
+            // A user installation may use either Windows Installer user context.
+            foreach (uint context in record.Scope == "当前用户" ? new uint[] { 2, 1 } : new uint[] { 4 })
+            {
+                string cached = MsiProperty(product, context, "LocalPackage");
+                string source = MsiProperty(product, context, "InstallSource");
+                if (cached.Length == 0 && source.Length == 0) continue;
+                if (string.IsNullOrWhiteSpace(record.LocalPackage)) record.LocalPackage = cached;
+                if (string.IsNullOrWhiteSpace(record.InstallSource)) record.InstallSource = source;
+                if (string.IsNullOrWhiteSpace(record.PackageFileName))
+                    record.PackageFileName = MsiProperty(product, context, "PackageName");
+                break;
+            }
+        }
 
         /// <summary>
         /// 扫描注册表，返回**全部**条目（含不可启动的），并填充 stats。
@@ -215,14 +337,7 @@ namespace Clover
                     return null;
                 }
 
-                Entry e = new Entry();
-                e.DisplayName = displayName;
-                e.Version = GetStr(sub, "DisplayVersion");
-                e.Publisher = GetStr(sub, "Publisher");
-                e.InstallDate = GetStr(sub, "InstallDate");
-                e.InstallLocation = GetStr(sub, "InstallLocation");
-                e.DisplayIcon = GetStr(sub, "DisplayIcon");
-                e.UninstallString = GetStr(sub, "UninstallString");
+                Entry e = ReadRegistration(sub, displayName, false);
 
                 // ---- 解析可启动路径 ----
                 string exe = ResolveLaunchPath(e);
@@ -545,13 +660,13 @@ namespace Clover
 
         static string GetStr(RegistryKey k, string name)
         {
-            try
-            {
-                object v = k.GetValue(name);
-                if (v == null) return "";
-                return Convert.ToString(v).Trim();
-            }
+            try { return ReadValue(k, name); }
             catch { return ""; }
+        }
+
+        static string ReadValue(RegistryKey k, string name)
+        {
+            return (Convert.ToString(k.GetValue(name)) ?? "").Trim();
         }
 
         /// <summary>输出文件路径。</summary>

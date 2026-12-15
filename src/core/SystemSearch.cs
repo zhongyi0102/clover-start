@@ -343,7 +343,7 @@ namespace Clover
                                      Dictionary<string, bool> seen, int depth)
         {
             if (depth > 3) return;
-            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            if (string.IsNullOrEmpty(dir) || AppPaths.InStartupFolder(dir) || !Directory.Exists(dir)) return;
             try
             {
                 foreach (string file in Directory.EnumerateFiles(dir))
@@ -464,6 +464,9 @@ namespace Clover
             try
             {
                 if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(path)) return;
+                string leaf = Path.GetFileNameWithoutExtension(path);
+                if (name.StartsWith("卸载", StringComparison.Ordinal) || name.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase)
+                    || (leaf ?? "").StartsWith("unins", StringComparison.OrdinalIgnoreCase)) return;
                 if (seen.ContainsKey(path)) return;
                 seen[path] = true;
                 list.Add(new SearchResult

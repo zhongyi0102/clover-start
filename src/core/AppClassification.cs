@@ -93,9 +93,9 @@ namespace Clover
                     if (Contains(settings.ActiveAppRoles, app.Path) || Contains(settings.LowValueUnmarked, app.Path)) role = AppRole.User;
                 }
                 if (hidden != null && hidden.IsException(app.Path)) role = AppRole.User;
-                app.Hidden = app.PanelSuppressed || (hidden != null && (hidden.IsHidden(app.Path) || app.AliasPaths.Exists(hidden.IsHidden)));
+                app.Hidden = app.PanelSuppressed || app.GroupedIntoParent || (hidden != null && (hidden.IsHidden(app.Path) || app.AliasPaths.Exists(hidden.IsHidden)));
                 // 仅迁移此前自动/建议收起的明确电脑入口。手动、批量隐藏和可选界面保留。
-                if (app.Hidden && !app.PanelSuppressed && role == AppRole.Computer && hidden != null && hidden.IsHidden(app.Path))
+                if (app.Hidden && !app.PanelSuppressed && !app.GroupedIntoParent && role == AppRole.Computer && hidden != null && hidden.IsHidden(app.Path))
                 {
                     HideReason reason = hidden.ReasonOf(app.Path);
                     if (reason.Type == HideReason.Kind.Automatic || reason.Type == HideReason.Kind.Suggested)

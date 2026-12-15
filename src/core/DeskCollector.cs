@@ -44,6 +44,8 @@ namespace Clover
         {
             public List<Candidate> Items = new List<Candidate>();
             public List<string> Skipped = new List<string>();   // 应用类等
+            public List<string> Unavailable = new List<string>();
+            public List<string> CloudOrLinked = new List<string>();
         }
 
         /// <summary>搬运结果。</summary>
@@ -76,16 +78,15 @@ namespace Clover
             List<string> dirs = new List<string>();
             try
             {
-                string user = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                if (!string.IsNullOrEmpty(user) && Directory.Exists(user)) dirs.Add(user);
+                string user = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolderOption.DoNotVerify);
+                if (!string.IsNullOrEmpty(user)) dirs.Add(user);
             }
             catch { }
 
             try
             {
-                string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
-                if (!string.IsNullOrEmpty(common) && Directory.Exists(common)
-                    && !dirs.Contains(common))
+                string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory, Environment.SpecialFolderOption.DoNotVerify);
+                if (!string.IsNullOrEmpty(common) && !dirs.Contains(common))
                     dirs.Add(common);
             }
             catch { }
@@ -108,18 +109,24 @@ namespace Clover
 
                     try
                     {
+                        if (DeskStorage.IsOnlineOnly(File.GetAttributes(dir)))
+                        {
+                            r.Unavailable.Add(label + "仅在线：" + dir);
+                            continue;
+                        }
                         foreach (string f in Directory.GetFiles(dir))
                         {
                             try
                             {
                                 FileAttributes attr = File.GetAttributes(f);
+                                if (SkipCloud(r, f, attr)) continue;
                                 if ((attr & (FileAttributes.Hidden | FileAttributes.System)) != 0)
                                 {
                                     r.Skipped.Add(Path.GetFileName(f));
                                     continue;
                                 }
                             }
-                            catch { }
+                            catch { r.Skipped.Add(Path.GetFileName(f)); continue; }
 
                             bool application = DesktopContentRules.Classify(f) == DesktopContentKind.Application
                                 && (f.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
@@ -143,13 +150,14 @@ namespace Clover
                             try
                             {
                                 FileAttributes attr = File.GetAttributes(sub);
+                                if (SkipCloud(r, sub, attr)) continue;
                                 if ((attr & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint)) != 0)
                                 {
                                     r.Skipped.Add(Path.GetFileName(sub));
                                     continue;
                                 }
                             }
-                            catch { }
+                            catch { r.Skipped.Add(Path.GetFileName(sub)); continue; }
 
                             Candidate c = new Candidate();
                             c.Path = sub;
@@ -160,6 +168,7 @@ namespace Clover
                     }
                     catch (Exception ex)
                     {
+                        r.Unavailable.Add(label + "读取失败：" + dir + "（" + ex.Message + "）");
                         try { Log.Warn("扫描桌面失败: " + dir + " / " + ex.Message); } catch { }
                     }
                 }
@@ -176,11 +185,21 @@ namespace Clover
             return r;
         }
 
+        static bool SkipCloud(ScanResult result, string path, FileAttributes attributes)
+        {
+            string reason = DeskStorage.SourceIssue(attributes);
+            if (reason == null) return false;
+            string name = Path.GetFileName(path);
+            result.Skipped.Add(name);
+            result.CloudOrLinked.Add(name + " · " + reason);
+            return true;
+        }
+
         static bool IsCommonDesktop(string dir)
         {
             try
             {
-                string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+                string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory, Environment.SpecialFolderOption.DoNotVerify);
                 return !string.IsNullOrEmpty(common)
                     && string.Equals(dir, common, StringComparison.OrdinalIgnoreCase);
             }
@@ -192,7 +211,10 @@ namespace Clover
         ///
         /// 同名自动加 (1)；占用/无权限跳过并汇总；每个成功项写路径日志。
         /// </summary>
-        public static MoveResult Collect(List<string> paths, string destDir)
+        public static MoveResult Collect(List<string> paths, string destDir, bool requireExisting = false)
+        { return Collect(paths, destDir, requireExisting ? DeskStorage.Guard(destDir) : null); }
+
+        internal static MoveResult Collect(List<string> paths, string destDir, Func<string> destinationProblem)
         {
             MoveResult r = new MoveResult();
             FileOperationLifetime.Scope scope = null;
@@ -200,7 +222,12 @@ namespace Clover
             {
                 scope = FileOperationLifetime.Enter("批量收纳 → " + destDir);
                 if (paths == null || string.IsNullOrEmpty(destDir)) return r;
-                if (!Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
+                if (!Directory.Exists(destDir))
+                {
+                    if (destinationProblem != null) throw new IOException("收纳目录暂不可用，文件留在原处");
+                    Directory.CreateDirectory(destDir);
+                }
+                var guard = destinationProblem ?? DeskStorage.Guard(destDir, DeskStorage.Volume(destDir));
 
                 foreach (string raw in paths)
                 {
@@ -230,7 +257,7 @@ namespace Clover
                     try
                     {
                         string target = MakeUniqueTarget(destDir, name, isFolder);
-                        VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, target);
+                        VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, target, guard);
                         if (!moved.Ok)
                         {
                             if (moved.TargetPublished) r.Partial.Add(new MoveEntry { From = src, To = moved.Target,
@@ -286,6 +313,7 @@ namespace Clover
                     r.Reasons.Add("取不到桌面路径");
                     return r;
                 }
+                var guard = DeskStorage.Guard(desktopDir, DeskStorage.Volume(desktopDir));
 
                 foreach (string raw in paths)
                 {
@@ -308,7 +336,7 @@ namespace Clover
                     try
                     {
                         string target = MakeUniqueTarget(desktopDir, name, isFolder);
-                        VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, target);
+                        VerifiedFileMove.Result moved = VerifiedFileMove.Move(src, target, guard);
                         if (!moved.Ok)
                         {
                             if (moved.TargetPublished) r.Partial.Add(new MoveEntry { From = src, To = moved.Target,

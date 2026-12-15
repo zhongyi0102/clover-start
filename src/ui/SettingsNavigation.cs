@@ -14,7 +14,7 @@ namespace Clover
         static readonly DependencyProperty NavigationProperty = DependencyProperty.RegisterAttached("Navigation", typeof(SettingsNavigation), typeof(SettingsNavigation));
         internal static SettingsNavigation For(Window window) { return (SettingsNavigation)window.GetValue(NavigationProperty); }
         internal readonly Grid Root = new Grid();
-        internal readonly TextBox Search = new TextBox();
+        internal readonly TextBox Search = new Wpf.Ui.Controls.TextBox();
         internal SettingsWindow.Section Current { get; private set; }
         internal ScrollViewer Page(SettingsWindow.Section section) { return pages[section]; }
         readonly Wpf.Ui.Controls.NavigationView navigation = new Wpf.Ui.Controls.NavigationView();
@@ -49,7 +49,12 @@ namespace Clover
                     { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                         Padding = first.Padding, Template = first.Template };
                 scroll.Content = columns[s]; pages[s] = scroll;
-                Wpf.Ui.Controls.NavigationViewItem item = new Wpf.Ui.Controls.NavigationViewItem { Content = Label(s), Tag = s };
+                Wpf.Ui.Controls.NavigationViewItem item = new Wpf.Ui.Controls.NavigationViewItem
+                {
+                    Content = Label(s),
+                    Tag = s,
+                    Icon = new Wpf.Ui.Controls.SymbolIcon { Symbol = IconFor(s) }
+                };
                 item.Click += delegate { Select((SettingsWindow.Section)item.Tag); };
                 navigation.MenuItems.Add(item); items[s] = item;
             }
@@ -60,10 +65,16 @@ namespace Clover
             Root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             Root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             DockPanel searchRow = new DockPanel { Margin = new Thickness(Ui.S.Lg, Ui.S.Md, Ui.S.Lg, Ui.S.Sm) };
-            TextBlock label = Ui.T("查找设置", 12, Ui.Sub); label.Margin = new Thickness(0, 0, Ui.S.Sm, 0); label.VerticalAlignment = VerticalAlignment.Center;
-            searchRow.Children.Add(label);
-            Search.Background = Ui.SearchBg; Search.Foreground = Ui.Fg; Search.CaretBrush = Ui.Fg; Search.BorderBrush = Ui.Line;
-            Search.Padding = new Thickness(Ui.S.Sm); AutomationProperties.SetName(Search, "查找设置");
+            // 占位文字放进输入框内（Windows 设置同款），不再在左侧另放一个灰色标签：
+            // 标签 + 空白输入框看起来像未完成的表单。
+            Wpf.Ui.Controls.TextBox fluentSearch = Search as Wpf.Ui.Controls.TextBox;
+            if (fluentSearch != null)
+            {
+                fluentSearch.PlaceholderText = "查找设置";
+                fluentSearch.Icon = new Wpf.Ui.Controls.SymbolIcon { Symbol = Wpf.Ui.Controls.SymbolRegular.Search24 };
+            }
+            Search.Background = Ui.Card; Search.Foreground = Ui.Fg; Search.CaretBrush = Ui.Fg; Search.BorderBrush = Ui.Edge;
+            Search.Padding = new Thickness(Ui.S.Sm, 6, Ui.S.Sm, 6); Search.MinHeight = 36; AutomationProperties.SetName(Search, "查找设置");
             Search.TextChanged += delegate { Find(); }; searchRow.Children.Add(Search); Root.Children.Add(searchRow);
             Grid.SetRow(navigation, 1); Root.Children.Add(navigation);
             results.Background = Ui.Bg; results.Foreground = Ui.Fg; results.BorderBrush = Ui.Line;
@@ -76,9 +87,17 @@ namespace Clover
                 if (navigation.PaneDisplayMode == mode) return;
                 StopLayoutAnimations(navigation);
                 navigation.PaneDisplayMode = mode;
+                AlignPane(mode);
                 navigation.ApplyTemplate(); navigation.ReplaceContent(host);
             };
+            AlignPane(navigation.PaneDisplayMode);
             Select(SettingsWindow.Section.General);
+        }
+        /// <summary>顶部分类模式下与上方搜索框、下方内容对齐，而不是贴着窗口左边缘。</summary>
+        void AlignPane(Wpf.Ui.Controls.NavigationViewPaneDisplayMode mode)
+        {
+            navigation.Margin = mode == Wpf.Ui.Controls.NavigationViewPaneDisplayMode.Top
+                ? new Thickness(Ui.S.Sm, 0, Ui.S.Sm, 0) : new Thickness(0);
         }
         internal void Select(SettingsWindow.Section section)
         {
@@ -119,6 +138,16 @@ namespace Clover
         { if (Search.Text.Length == 0) return false; Search.Clear(); Search.Focus(); return true; }
         static string Label(SettingsWindow.Section section)
         { return new[] { "常规", "任务栏", "桌面收纳", "维护与诊断" }[(int)section]; }
+        static Wpf.Ui.Controls.SymbolRegular IconFor(SettingsWindow.Section section)
+        {
+            switch (section)
+            {
+                case SettingsWindow.Section.Taskbar: return Wpf.Ui.Controls.SymbolRegular.Window24;
+                case SettingsWindow.Section.DeskFiles: return Wpf.Ui.Controls.SymbolRegular.Folder24;
+                case SettingsWindow.Section.Maintenance: return Wpf.Ui.Controls.SymbolRegular.Wrench24;
+                default: return Wpf.Ui.Controls.SymbolRegular.Settings24;
+            }
+        }
         static void StopLayoutAnimations(DependencyObject node)
         {
             FrameworkElement element = node as FrameworkElement;

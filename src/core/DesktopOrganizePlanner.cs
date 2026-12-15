@@ -38,6 +38,7 @@ namespace Clover
         public List<string> MatchedRules = new List<string>();
         public string TargetDirectory = "";
         public string TargetPath = "";
+        internal string TargetVolume = "";
         public string Reason = "";
 
         public bool Executable
@@ -95,8 +96,8 @@ namespace Clover
                     string dir;
                     try { dir = Path.GetFullPath(rawDir ?? "").TrimEnd('\\'); }
                     catch { continue; }
-                    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir) || !seen.Add(dir))
-                        continue;
+                    if (string.IsNullOrEmpty(dir) || !seen.Add(dir)) continue;
+                    if (DeskStorage.Problem(dir) != null) { result.Skipped.Add(dir); continue; }
 
                     string[] entries;
                     try { entries = Directory.GetFileSystemEntries(dir); }
@@ -194,6 +195,7 @@ namespace Clover
                     }
 
                     item.TargetDirectory = targetDir;
+                    item.TargetVolume = DeskStorage.Volume(targetDir);
                     item.TargetPath = MakeUniqueTarget(targetDir, item.Name,
                         item.IsDirectory, reservedTargets);
                     reservedTargets.Add(Normalize(item.TargetPath));
@@ -374,7 +376,8 @@ namespace Clover
                     error = "目标文件夹不存在或不可用";
                     return false;
                 }
-                targetDir = Path.GetFullPath(targetDir).TrimEnd('\\');
+                targetDir = Path.GetFullPath(targetDir);
+                if (targetDir.Length > Path.GetPathRoot(targetDir).Length) targetDir = targetDir.TrimEnd('\\');
 
                 string src = Path.GetFullPath(source).TrimEnd('\\');
                 string parent = (Path.GetDirectoryName(src) ?? "").TrimEnd('\\');
@@ -553,6 +556,9 @@ namespace Clover
     {
         public static DesktopOrganizeExecution Execute(
             IEnumerable<DesktopOrganizePlanItem> planItems)
+        { return Execute(planItems, null); }
+
+        internal static DesktopOrganizeExecution Execute(IEnumerable<DesktopOrganizePlanItem> planItems, Func<string, string> destinationProblem)
         {
             DesktopOrganizeExecution result = new DesktopOrganizeExecution();
             if (planItems == null) return result;
@@ -588,9 +594,11 @@ namespace Clover
                         continue;
                     }
 
+                    Func<string> guard = () => (destinationProblem == null ? null : destinationProblem(item.TargetDirectory))
+                        ?? DeskStorage.Problem(item.TargetDirectory, item.TargetVolume);
                     VerifiedFileMove.Result moved = item.Action == DesktopRuleAction.Copy
-                        ? VerifiedFileMove.Copy(item.Source, item.TargetPath)
-                        : VerifiedFileMove.Move(item.Source, item.TargetPath);
+                        ? VerifiedFileMove.Copy(item.Source, item.TargetPath, guard)
+                        : VerifiedFileMove.Move(item.Source, item.TargetPath, guard);
                     one.Ok = moved.Ok;
                     one.Target = moved.Target;
                     one.Message = moved.Message ?? "";

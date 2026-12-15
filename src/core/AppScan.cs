@@ -38,6 +38,7 @@ namespace Clover
         public static ScanResult RunDetailed(string baseDir)
         {
             DateTime started = DateTime.UtcNow;
+            ShortcutResolver.Clear();
             Dictionary<string, string> before = Snapshot(baseDir);
             bool ok;
             try

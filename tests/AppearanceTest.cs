@@ -364,7 +364,7 @@ namespace Clover
             }
 
             // RefreshGlassSoon（启动 / 显示面板 / 尺寸变化）
-            Check(MethodBodyContains(srcDir, "PanelWindow.cs", "void RefreshGlassSoon(int delayMs)", "InjectGlassParams()"),
+            Check(MethodBodyContains(srcDir, "PanelWindow.Lifecycle.cs", "void RefreshGlassSoon(int delayMs)", "InjectGlassParams()"),
                 "★RefreshGlassSoon 里注入参数（启动路径）");
 
             // ApplyTheme（切主题）

@@ -306,10 +306,13 @@ namespace Clover
             string srcDir = FindSourceDir();
             if (srcDir != null)
             {
-                string path = Path.Combine(srcDir, "ui", "GlassBackdrop.cs");
-                if (File.Exists(path))
+                string uiDir = Path.Combine(srcDir, "ui");
+                string[] files = Directory.Exists(uiDir) ? Directory.GetFiles(uiDir, "GlassBackdrop*.cs") : new string[0];
+                if (files.Length > 0)
                 {
-                    string text = File.ReadAllText(path, Encoding.UTF8);
+                    StringBuilder sb = new StringBuilder();
+                    foreach (string f in files) sb.AppendLine(File.ReadAllText(f, Encoding.UTF8));
+                    string text = sb.ToString();
                     Check(text.IndexOf("guardLayer.Children.Clear()", StringComparison.Ordinal) >= 0,
                         "★关掉时调用 Children.Clear()（不残留蒙层）");
                     Check(text.IndexOf("if (!ContrastGuardEnabled) return;", StringComparison.Ordinal) >= 0,

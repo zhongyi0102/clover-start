@@ -30,9 +30,16 @@ namespace Clover
 
         public static bool IsEligible(AppItem app, long dismissedAt, long nowTicks)
         {
+            return IsEligible(app, dismissedAt, nowTicks, 3);
+        }
+
+        public static bool IsEligible(AppItem app, long dismissedAt, long nowTicks, int retentionDays)
+        {
             if (!CanPin(app) || app.Usage <= 0) return false;
             if (dismissedAt > 0 && app.LastUsed <= dismissedAt) return false;
-            return app.LastUsed > nowTicks - UsageStore.RecentWindowTicks && app.LastUsed <= nowTicks;
+            if (retentionDays <= 0) return app.LastUsed > 0 && app.LastUsed <= nowTicks;
+            long windowTicks = retentionDays == 3 ? UsageStore.RecentWindowTicks : TimeSpan.FromDays(retentionDays).Ticks;
+            return app.LastUsed > nowTicks - windowTicks && app.LastUsed <= nowTicks;
         }
     }
 }

@@ -11,7 +11,7 @@ namespace Clover
         static int passed, failed;
         static void Check(bool ok, string label) { if (ok) passed++; else failed++; Console.WriteLine((ok ? "PASS  " : "FAIL  ") + label); }
         static AppItem App(string path, string name = "应用") { return new AppItem { Name = name, Path = path, Source = AppPaths.SourceStartMenu }; }
-        static void Link(string path, string target, string args = "", string cwd = null, int style = 1, bool admin = false)
+        static void Link(string path, string target, string args = "", string cwd = null, int style = 1, bool admin = false, string icon = null)
         {
             object shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")), shortcut = null;
             try
@@ -19,16 +19,99 @@ namespace Clover
                 shortcut = shell.GetType().InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { path });
                 foreach (var item in new Dictionary<string, object> { { "TargetPath", target }, { "Arguments", args }, { "WorkingDirectory", cwd ?? Path.GetDirectoryName(target) }, { "WindowStyle", style } })
                     shortcut.GetType().InvokeMember(item.Key, System.Reflection.BindingFlags.SetProperty, null, shortcut, new[] { item.Value });
+                if (icon != null) shortcut.GetType().InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { icon + ",0" });
                 shortcut.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
                 if (admin) { byte[] bytes = File.ReadAllBytes(path); bytes[21] |= 0x20; File.WriteAllBytes(path, bytes); }
             }
             finally { if (shortcut != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shortcut); System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell); }
         }
+
+        static void MultipleSources(string root)
+        {
+            Directory.CreateDirectory(Path.Combine(root, "config"));
+            string signed = Path.Combine(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory(), "csc.exe");
+            string installation = Path.Combine(root, "Install"); Directory.CreateDirectory(installation);
+            string core = Path.Combine(installation, "Demo.exe"), architecture = Path.Combine(installation, "Demo64.exe");
+            File.Copy(signed, core); File.Copy(signed, architecture);
+            string main = Path.Combine(root, "Demo.lnk"); Link(main, architecture);
+            var record = new RegistryScanner.Entry { DisplayName = "Demo v4.8", Version = "4.8", LaunchPath = core, Launchable = true };
+            var apps = AppDedup.Merge(new List<AppItem> { App(main, "Demo") }, new List<RegistryScanner.Entry> { record }, null, null);
+            Check(apps.Count == 1 && apps[0].Path == main && apps[0].InstallationTarget == core
+                && apps[0].MergedSources.Single().Reason == AppDedup.ArchitectureEntry, "同目录、签名和版本一致的不同位数程序归入一个安装并解释原因");
+            var otherRecord = new RegistryScanner.Entry { DisplayName = "Demo", Version = "5", LaunchPath = architecture, Launchable = true };
+            apps = AppDedup.Merge(new List<AppItem> { App(main, "Demo") }, new List<RegistryScanner.Entry> { record, otherRecord }, null, null);
+            Check(apps.Count == 2 && apps.Single(a => a.Path == main).InstallationTarget == architecture,
+                "两个目标各有安装登记时不按不同位数规则吞掉安装");
+
+            string settings = Path.Combine(installation, "input_update.exe"), engine = Path.Combine(installation, "input_server.exe");
+            File.Copy(signed, settings); File.Copy(signed, engine);
+            var identity = System.Diagnostics.FileVersionInfo.GetVersionInfo(settings);
+            var input = new RegistryScanner.Entry { DisplayName = identity.ProductName, Version = identity.ProductVersion, LaunchPath = engine, Launchable = true };
+            string open = Path.Combine(root, "设置.lnk"), transfer = Path.Combine(root, "传文件.lnk");
+            Link(open, settings, "-showsetting"); Link(transfer, settings, "-showfiletransfer");
+            apps = AppDedup.Merge(new List<AppItem> { App(open, input.DisplayName), App(transfer, "传文件") }, new List<RegistryScanner.Entry> { input }, null, null);
+            Check(apps.Count == 2 && apps.Exists(a => a.Path == transfer) && apps.Single(a => a.Path == open).MergedSources.Single().Reason == AppDedup.SettingsEntry,
+                "明确的输入法设置入口吸收引擎登记，其他参数入口单独保留");
+
+            string proxy = Path.Combine(root, "DemoProxy.exe"), proxyLink = Path.Combine(root, "代理快捷方式.lnk"), alias = Path.Combine(root, "a.lnk");
+            File.WriteAllBytes(proxy, new byte[] { 1 });
+            Link(proxyLink, proxy, icon: core); Link(alias, proxy, icon: core);
+            var shortcut = App(proxyLink, "Demo"); shortcut.Version = "0.0.0.0";
+            apps = AppDedup.Merge(new List<AppItem> { App(alias, "Demo（Karing 代理）"), shortcut }, new List<RegistryScanner.Entry> { record }, null, null);
+            Check(apps.Count == 1 && apps[0].Path == proxyLink && LaunchEntries.Target(apps[0]) == proxy && apps[0].Version == record.Version
+                && apps[0].MergedSources.Any(s => s.Reason == AppDedup.ProxyEntry) && apps[0].AliasPaths.Contains(alias),
+                "等价代理别名收敛，保留代理动作和真实安装版本");
+            var owningAction = apps.Single();
+            var legacyOwner = new AppItem { LaunchExecutable = signed, EntryOwner = proxy };
+            var installOwner = new AppItem { LaunchExecutable = signed, EntryOwner = core };
+            Check(PanelAppIdentity.RelatedSources(apps, legacyOwner).Single() == owningAction
+                && PanelAppIdentity.RelatedSources(apps, installOwner).Single() == owningAction,
+                "旧代理路径和安装路径都能找到自定义入口的原应用");
+            var distinct = App(transfer, "Demo");
+            Check(!AppDedup.MatchesRegistration(distinct, record), "相同名称和签名不足以合并其他用途");
+
+            const string shellId = "Clover.Tests.Demo";
+            string shellPath = AppPaths.FromAumid(shellId);
+            var shell = new StoreAppScanner.Entry { DisplayName = "本地化应用名", Aumid = shellId, LaunchPath = shellPath,
+                TargetPath = architecture, HasActionEvidence = true };
+            var known = App(main, "Demo"); known.Aumid = shellId;
+            apps = AppDedup.Merge(new List<AppItem> { known }, null, new List<StoreAppScanner.Entry> { shell }, null);
+            Check(apps.Count == 1 && apps[0].MergedSources.Single().Path == shellPath && apps[0].AliasNames.Contains(shell.DisplayName),
+                "Windows 标识和启动动作匹配时中英文名称作为同一入口的别名");
+            known = App(main, "Demo"); known.Aumid = shellId;
+            apps = AppDedup.Merge(new List<AppItem> { known }, null, new List<StoreAppScanner.Entry> { shell }, null, isHidden: path => path == main);
+            Check(apps.Count == 2 && !known.AliasPaths.Contains(shellPath), "已有一个来源被隐藏时，保留另一个来源的可见状态");
+            shell.Arguments = "--another-profile";
+            known = App(main, "Demo"); known.Aumid = shellId;
+            apps = AppDedup.Merge(new List<AppItem> { known }, null, new List<StoreAppScanner.Entry> { shell }, null);
+            Check(apps.Count == 2, "相同目标但 Shell 参数不同保留独立入口");
+            shell.Arguments = ""; shell.WorkingDirectory = root;
+            apps = AppDedup.Merge(new List<AppItem> { known }, null, new List<StoreAppScanner.Entry> { shell }, null);
+            Check(apps.Count == 2, "Windows 标识相同但已读到不同起始位置，仍保留两种动作");
+
+            var startup = App(main, "Demo"); startup.Source = AppPaths.SourceStartupFolder;
+            var portable = App(architecture, "Demo"); portable.Source = AppPaths.SourcePortable;
+            apps = AppDedup.Merge(new List<AppItem> { startup, portable }, null, null, null);
+            Check(apps.Count == 1 && apps[0].Path == architecture && apps[0].AliasPaths.Contains(startup.Path),
+                "启动文件夹不增加面板入口；已保存的同动作路径仍可继承隐藏设置");
+
+            string userMenu = Path.Combine(root, "UserMenu"), commonMenu = Path.Combine(root, "CommonMenu");
+            Directory.CreateDirectory(userMenu); Directory.CreateDirectory(commonMenu);
+            string one = Path.Combine(userMenu, "同名.lnk"), two = Path.Combine(commonMenu, "同名.lnk");
+            Link(one, core); Link(two, architecture, "--profile");
+            Check(NativeScanner.Scan(root, new[] { userMenu, commonMenu }) && Catalog.Load(root).Apps.Count == 2,
+                "重扫后同名不同动作不在发现阶段被丢弃");
+            Link(two, core); ShortcutResolver.Clear();
+            Check(NativeScanner.Scan(root, new[] { commonMenu, userMenu }) && Catalog.Load(root).Apps.Count == 1,
+                "再次重扫把相同动作合并，扫描顺序不影响结果");
+        }
+
         [STAThread] static int Main()
         {
             string root = Path.Combine(Path.GetTempPath(), "clover-panel-identity-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(Path.Combine(root, "config"));
             try
             {
+                MultipleSources(Path.Combine(root, "Sources"));
                 string exe = Path.Combine(root, "base.exe"), hans = Path.Combine(root, "tool-hans.exe"), old = Path.Combine(root, "old"); Directory.CreateDirectory(old);
                 File.WriteAllBytes(exe, new byte[] { 1 }); File.WriteAllBytes(hans, new byte[] { 2 });
                 string left = Path.Combine(root, "普通入口.lnk"), right = Path.Combine(root, "其他名称.lnk"); Link(left, exe); Link(right, exe);

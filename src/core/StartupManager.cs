@@ -43,6 +43,18 @@ namespace Clover
             public string Source { get { return Kind == Kind.Run ? "注册表 Run" : Kind == Kind.StartupFolder ? "启动文件夹" : Kind == Kind.Task ? "计划任务" : Kind == Kind.RunOnce ? "RunOnce（一次性）" : Kind == Kind.Service ? "自动服务（只读）" : "启动驱动（只读）"; } }
             public string Scope { get { return AllUsers ? "所有用户／机器级" : "当前用户"; } }
             public string Status { get { return State == State.Enabled ? "已启用" : State == State.Disabled ? "已禁用" : "状态未知"; } }
+            public string PublisherDisplay { get { return string.IsNullOrWhiteSpace(Publisher) ? "—" : Publisher; } }
+            public string LocationLabel
+            {
+                get
+                {
+                    if (Kind == Kind.Service) return "自动服务 (只读)";
+                    if (Kind == Kind.Driver) return "启动驱动 (只读)";
+                    string kind = Kind == Kind.Run ? "注册表" : Kind == Kind.StartupFolder ? "启动文件夹" : Kind == Kind.Task ? "计划任务" : "RunOnce";
+                    return kind + " (" + (AllUsers ? "所有用户" : "当前用户") + ")";
+                }
+            }
+            public bool IsEnabled { get { return State == State.Enabled; } }
             public Entry Copy() { return (Entry)MemberwiseClone(); }
         }
         internal sealed class Inventory

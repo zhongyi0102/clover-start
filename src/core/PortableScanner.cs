@@ -8,7 +8,7 @@ namespace Clover
 {
     /// <summary>
     /// 识别“没有开始菜单/桌面快捷方式”的软件（Green/便携版，例如 geek.exe 这种直接解压就用的）。
-    /// 做法：扫描常见软件目录（以及 %ProgramFiles%、%LOCALAPPDATA%\Programs），
+    /// 做法：扫描配置的目录或常见软件收藏目录，
     /// 每个含主程序的文件夹挑出一个主 exe 作为应用，追加进 apps.json。
     /// 可选的根目录配置在 config\portable-roots.json：{"roots":["D:\\Software\\Portable"]}。
     /// </summary>
@@ -32,15 +32,51 @@ namespace Clover
         /// <summary>单次扫描总超时（毫秒），超时就中止并写日志。</summary>
         const int ScanTimeoutMs = 60000;
 
-        /// <summary>本次扫描的开始时间与已处理文件数，用于限流。</summary>
-        static DateTime scanStart;
-        static int fileCount;
-        static bool aborted;
-
-        class Cand
+        internal sealed class Candidate
         {
             public string Name;
             public string Path;
+        }
+
+        sealed class ScanState
+        {
+            internal readonly Stopwatch Time = Stopwatch.StartNew();
+            internal readonly List<Candidate> Found = new List<Candidate>();
+            internal Action<string> Warning;
+            internal int Files, Directories;
+            internal bool Stopped;
+
+            internal void Warn(string reason)
+            {
+                if (Warning != null) Warning("便携识别（" + reason + "）");
+            }
+
+            internal bool ShouldStop()
+            {
+                if (Stopped) return true;
+                string reason = Files >= MaxFiles ? "达到文件数上限" :
+                    Time.ElapsedMilliseconds > ScanTimeoutMs ? "扫描超时" : null;
+                if (reason == null) return false;
+                Stopped = true;
+                Warn(reason);
+                Log.Warn("便携软件扫描中止：" + reason + "，保留已读取结果");
+                return true;
+            }
+        }
+
+        // The inventory reads the same discovery roots without changing the launcher's cache.
+        internal static List<Candidate> Discover(string baseDir, Action<string> warning = null)
+        {
+            int visited;
+            return Discover(baseDir, warning, out visited);
+        }
+
+        static List<Candidate> Discover(string baseDir, Action<string> warning, out int visited)
+        {
+            var state = new ScanState { Warning = warning };
+            foreach (string root in Roots(baseDir, warning)) Walk(root, 1, state);
+            visited = state.Directories;
+            return state.Found;
         }
 
         // exe 文件名里出现这些词就不是应用本体（卸载器、安装器、更新器、崩溃上报……）
@@ -88,9 +124,6 @@ namespace Clover
         /// <summary>把识别到的便携/无快捷方式软件补进 apps.json，返回新增数量。</summary>
         public static int Merge(string baseDir)
         {
-            scanStart = DateTime.Now;
-            fileCount = 0;
-            aborted = false;
             try
             {
                 string appsPath = Path.Combine(baseDir, "config", "apps.json");
@@ -119,42 +152,32 @@ namespace Clover
                 }
 
                 HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (object o in apps)
                 {
                     Dictionary<string, object> m = o as Dictionary<string, object>;
                     if (m == null) continue;
-                    paths.Add(Str(m, "path"));
-                    names.Add(Str(m, "name"));
+                    string p = Str(m, "path");
+                    paths.Add(AppPaths.Normalize(p));
+                    if (p.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string target = ShortcutResolver.Resolve(p);
+                        if (!string.IsNullOrEmpty(target)) paths.Add(AppPaths.Normalize(target));
+                    }
                 }
 
                 List<string> hidden = LoadHidden(baseDir);
 
-                List<string> normNames = new List<string>();
-                foreach (object o in apps)
-                {
-                    Dictionary<string, object> m = o as Dictionary<string, object>;
-                    if (m == null) continue;
-                    string n = Norm(Str(m, "name"));
-                    if (n.Length > 0) normNames.Add(n);
-                }
-
-                List<Cand> found = new List<Cand>();
-                int visited = 0;
-                foreach (string r in Roots(baseDir)) Walk(r, 1, found, ref visited);
+                int visited;
+                List<Candidate> found = Discover(baseDir, null, out visited);
 
                 int added = 0;
-                foreach (Cand c in found)
+                foreach (Candidate c in found)
                 {
                     if (added >= MaxApps) break;
                     if (string.IsNullOrEmpty(c.Path) || string.IsNullOrEmpty(c.Name)) continue;
-                    if (!paths.Add(c.Path)) continue;
+                    if (!paths.Add(AppPaths.Normalize(c.Path))) continue;
 
                     string name = c.Name.Trim();
-                    if (names.Contains(name)) continue;
-                    if (NameDup(name, normNames)) continue;
-                    names.Add(name);
-                    normNames.Add(Norm(name));
 
                     string cat = Catalog.GuessCategory(name);
                     if (hidden.Contains(cat)) cat = "其他";
@@ -180,9 +203,10 @@ namespace Clover
                     if (ia < 0) ia = order.Count;
                     if (ib < 0) ib = order.Count;
                     if (ia != ib) return ia.CompareTo(ib);
-                    return string.Compare(Str(a, "name"), Str(b, "name"),
+                    int byName = string.Compare(Str(a, "name"), Str(b, "name"),
                         System.Globalization.CultureInfo.GetCultureInfo("zh-CN"),
                         System.Globalization.CompareOptions.None);
+                    return byName != 0 ? byName : string.Compare(Str(a, "path"), Str(b, "path"), StringComparison.OrdinalIgnoreCase);
                 });
 
                 root["apps"] = apps;
@@ -202,69 +226,47 @@ namespace Clover
             }
         }
 
-        static void Walk(string dir, int depth, List<Cand> found, ref int visited)
+        static void Walk(string dir, int depth, ScanState scan)
         {
-            if (depth > MaxDepth || visited >= MaxDirs) return;
-            if (ShouldAbort()) return;
-            visited++;
+            if (depth > MaxDepth || scan.ShouldStop()) return;
+            if (scan.Directories >= MaxDirs) { scan.Warn("达到目录数上限"); scan.Stopped = true; return; }
+            scan.Directories++;
             try
             {
                 if (SkipDir(dir)) return;
+                if (scan.Warning != null && (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return;
 
-                string main = PickMainExe(dir);
+                string main = PickMainExe(dir, scan);
                 if (main != null)
                 {
-                    found.Add(new Cand { Name = DisplayName(main), Path = main });
+                    scan.Found.Add(new Candidate { Name = DisplayName(main), Path = main });
                     return; // 这个文件夹就是一个软件，不再往下钻
                 }
 
-                string[] subs;
-                try { subs = Directory.GetDirectories(dir); } catch { return; }
-                foreach (string s in subs)
+                if (depth == MaxDepth || scan.ShouldStop()) return;
+                foreach (string s in Directory.EnumerateDirectories(dir))
                 {
-                    if (ShouldAbort()) return;
-                    Walk(s, depth + 1, found, ref visited);
+                    if (scan.ShouldStop()) return;
+                    Walk(s, depth + 1, scan);
                 }
             }
-            catch { }
-        }
-
-        /// <summary>
-        /// 扫描限流：超过总文件数上限或总超时就中止本次扫描（已找到的结果仍然保留）。
-        /// 防止目录异常庞大时长时间占用磁盘 IO 拖慢系统。
-        /// </summary>
-        static bool ShouldAbort()
-        {
-            if (aborted) return true;
-
-            if (fileCount >= MaxFiles)
-            {
-                aborted = true;
-                Log.Warn("便携软件扫描中止：文件数超过上限 " + MaxFiles + "，本次只处理已扫到的部分");
-                return true;
-            }
-
-            if ((DateTime.Now - scanStart).TotalMilliseconds > ScanTimeoutMs)
-            {
-                aborted = true;
-                Log.Warn("便携软件扫描中止：超过 " + (ScanTimeoutMs / 1000) + " 秒超时限制，本次只处理已扫到的部分");
-                return true;
-            }
-            return false;
+            catch { scan.Warn("部分目录无法读取"); }
         }
 
         /// <summary>挑出这个文件夹里的主程序；容器目录（多个候选又看不出主次）返回 null 继续往下找。</summary>
-        static string PickMainExe(string dir)
+        static string PickMainExe(string dir, ScanState scan)
         {
             string[] files;
-            try { files = Directory.GetFiles(dir, "*.exe"); } catch { return null; }
+            try { files = Directory.GetFiles(dir, "*.exe"); }
+            catch { scan.Warn("部分目录无法读取"); return null; }
 
-            fileCount += files.Length;
-            if (ShouldAbort()) return null;
+            scan.Files += files.Length;
+            if (scan.ShouldStop()) return null;
 
             List<string> cands = new List<string>();
             foreach (string f in files)
             {
+                if (scan.ShouldStop()) return null;
                 try
                 {
                     FileInfo fi = new FileInfo(f);
@@ -272,7 +274,7 @@ namespace Clover
                     if (IsJunk(fi.Name, fi.FullName)) continue;
                     cands.Add(f);
                 }
-                catch { }
+                catch { scan.Warn("部分程序无法读取"); }
             }
             if (cands.Count == 0) return null;
             if (cands.Count == 1) return cands[0];
@@ -430,21 +432,6 @@ namespace Clover
             return false;
         }
 
-        /// <summary>名称去重：归一化后相同，或一方包含另一方（PotPlayer / PotPlayer 64 bit）。</summary>
-        static bool NameDup(string name, List<string> normNames)
-        {
-            string n = Norm(name);
-            if (n.Length < 3) return false;
-            foreach (string e in normNames)
-            {
-                if (e.Length < 3) continue;
-                if (n == e) return true;
-                if (n.Length >= 4 && e.Length >= 4 && (n.IndexOf(e, StringComparison.Ordinal) >= 0 || e.IndexOf(n, StringComparison.Ordinal) >= 0))
-                    return true;
-            }
-            return false;
-        }
-
         static bool SkipDir(string dir)
         {
             try
@@ -492,37 +479,63 @@ namespace Clover
         }
 
         /// <summary>扫描根目录：优先 config\portable-roots.json，否则自动推断常见软件目录。</summary>
-        static List<string> Roots(string baseDir)
+        static List<string> Roots(string baseDir, Action<string> warning)
         {
             List<string> list = new List<string>();
             string cfgPath = Path.Combine(baseDir, "config", "portable-roots.json");
-            if (File.Exists(cfgPath))
+            bool hasConfig = File.Exists(cfgPath);
+            JsonIO.ReadResult source = warning == null ? null : JsonIO.ReadDetailed(cfgPath);
+            if (source != null && source.UsedBackup) warning("便携识别目录（来自备份）");
+            List<string> extraList = new List<string>();
+            if (hasConfig || source != null && (source.Success || source.PrimaryError != "文件不存在" || source.BackupError != "文件不存在"))
             {
                 try
                 {
                     JavaScriptSerializer ser = new JavaScriptSerializer();
                     ser.MaxJsonLength = int.MaxValue;
-                    Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(JsonIO.Read(cfgPath));
-                    object arr;
-                    if (d != null && d.TryGetValue("roots", out arr) && arr != null)
+                    Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(source == null ? JsonIO.Read(cfgPath) : source.Text);
+                    object arr = null;
+                    bool hasExplicitRoots = d != null && d.TryGetValue("roots", out arr) && arr is System.Collections.IList;
+                    if (hasExplicitRoots)
                     {
                         foreach (object o in JsonIO.AsArray(arr))
                         {
                             string p = Convert.ToString(o);
-                            if (!string.IsNullOrEmpty(p) && Directory.Exists(p)) list.Add(p);
+                            if (warning != null && (string.IsNullOrEmpty(p) || !Path.IsPathRooted(p) || p.StartsWith("\\\\", StringComparison.Ordinal)))
+                            { warning("便携识别目录（部分位置无效）"); continue; }
+                            if (!string.IsNullOrEmpty(p) && Directory.Exists(p)) Add(list, p);
+                            else if (warning != null) warning("便携识别目录（部分位置不可用）");
                         }
                     }
+                    object extraObj = null;
+                    bool hasExtra = d != null && d.TryGetValue("extraRoots", out extraObj) && extraObj is System.Collections.IList;
+                    if (hasExtra)
+                    {
+                        foreach (object o in JsonIO.AsArray(extraObj))
+                        {
+                            string p = Convert.ToString(o);
+                            if (!string.IsNullOrEmpty(p) && Path.IsPathRooted(p) && !p.StartsWith("\\\\", StringComparison.Ordinal) && Directory.Exists(p))
+                                Add(extraList, p);
+                        }
+                    }
+                    if (!hasExplicitRoots && !hasExtra && warning != null) warning("便携识别目录（无法读取）");
+                    if (hasExplicitRoots && warning != null && list.Count == 0) return list;
                 }
-                catch { }
+                catch { if (warning != null) warning("便携识别目录（无法读取）"); }
+                if (warning != null && list.Count == 0 && extraList.Count == 0) return list;
             }
 
             if (list.Count == 0)
             {
-                // 只扫“软件收藏”类目录：Program Files 里的程序基本都有开始菜单快捷方式，
-                // 扫它只会带进一堆服务/OEM 组件，所以默认不扫（需要时可写进 portable-roots.json）。
+                // 只扫“软件收藏”类目录与当前用户标准安装目录（%LocalAppData%\Programs）：
+                // Program Files 里的程序基本都有开始菜单快捷方式，扫它只会带进一堆服务/OEM 组件，
+                // 所以默认不扫（需要时可写进 portable-roots.json）。
                 string[] names = new string[] { "Software", "Portable", "Programs", "Apps", "Tools", "绿色软件", "软件", "应用" };
                 try
                 {
+                    string localPrograms = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
+                    Add(list, localPrograms);
                     foreach (DriveInfo d in DriveInfo.GetDrives())
                     {
                         if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
@@ -531,6 +544,7 @@ namespace Clover
                 }
                 catch { }
             }
+            foreach (string extra in extraList) Add(list, extra);
 
             // 去掉被其它根包含的根，避免重复扫描
             List<string> result = new List<string>();

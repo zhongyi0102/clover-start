@@ -57,13 +57,15 @@ namespace Clover
             header.ColumnDefinitions.Add(new ColumnDefinition());
             header.ColumnDefinitions.Add(new ColumnDefinition());
             header.ColumnDefinitions.Add(new ColumnDefinition());
+            header.ColumnDefinitions.Add(new ColumnDefinition());
             header.ColumnDefinitions[0].Width = GridLength.Auto;          // logo
             header.ColumnDefinitions[1].Width = GridLength.Auto;          // 弹性留白
             // 第 2 列（搜索框）从 Auto 改成 Star：
             // Auto 会让搜索框停在 300px 的固定宽度，右侧全是空白；
             // Star 让它吃掉剩余空间，成为顶行的主角（目标图就是这样）。
             header.ColumnDefinitions[2].Width = new GridLength(1, GridUnitType.Star);
-            header.ColumnDefinitions[3].Width = GridLength.Auto;          // 窗口按钮
+            header.ColumnDefinitions[3].Width = GridLength.Auto;          // 快捷菜单按钮
+            header.ColumnDefinitions[4].Width = GridLength.Auto;          // 窗口按钮
 
             Image logo = new Image();
             logo.Source = Ui.LoadCloverIcon(Path.Combine(baseDir, "res", "clover.png"));
@@ -100,10 +102,9 @@ namespace Clover
             Grid.SetColumn(searchBorder, 2);
 
             Grid sg = new Grid();
-            sg.ColumnDefinitions.Add(new ColumnDefinition());
-            sg.ColumnDefinitions.Add(new ColumnDefinition());
-            sg.ColumnDefinitions[0].Width = new GridLength(34);
-            sg.ColumnDefinitions[1].Width = new GridLength(1, GridUnitType.Star);
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            sg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             TextBlock sic = new TextBlock();
             sic.Text = "\uE721";
@@ -135,20 +136,116 @@ namespace Clover
             searchBox.Foreground = Ui.Fg;
             searchBox.VerticalContentAlignment = VerticalAlignment.Center;
             searchBox.Padding = new Thickness(0, 0, 8, 0);
-            searchBox.TextChanged += delegate { OnSearchChanged(); };
+            Button clearSearchBtn = new Button
+            {
+                Content = Ui.T("×", 13, Ui.Sub),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Width = 26,
+                Height = 26,
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand,
+                Visibility = Visibility.Collapsed,
+                ToolTip = "清空搜索 (Esc)",
+                Template = MakeButtonTemplate(13)
+            };
+            AutomationProperties.SetName(clearSearchBtn, "清空搜索");
+            clearSearchBtn.MouseEnter += delegate { clearSearchBtn.Background = Ui.Hover; };
+            clearSearchBtn.MouseLeave += delegate { clearSearchBtn.Background = Brushes.Transparent; };
+            clearSearchBtn.Click += delegate { searchBox.Clear(); searchBox.Focus(); };
+            Grid.SetColumn(clearSearchBtn, 2);
+
+            searchBox.TextChanged += delegate
+            {
+                clearSearchBtn.Visibility = searchBox.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                OnSearchChanged();
+            };
+            searchBox.PreviewKeyDown += OnSoftwareSearchKey;
             AutomationProperties.SetName(searchBox, "搜索应用");
 
             fg.Children.Add(searchHint);
             fg.Children.Add(searchBox);
             sg.Children.Add(fg);
+            sg.Children.Add(clearSearchBtn);
             searchBorder.Child = sg;
             header.Children.Add(searchBorder);
+
+            // 顶栏快捷设置菜单按钮（放在窗口按钮胶囊左侧，保持 winButtons 严格为 3 个原生窗口按钮）
+            Button quickMenuBtn = MakeHeaderButton("\uE713", null);
+            quickMenuBtn.ToolTip = "设置、外观与启动项管理";
+            AutomationProperties.SetName(quickMenuBtn, "快捷设置菜单");
+            Border quickMenuHost = new Border
+            {
+                Height = 36,
+                Width = 36,
+                CornerRadius = new CornerRadius(18),
+                Background = Ui.SearchBg,
+                BorderBrush = Ui.Line,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, Ui.S.Xs, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = quickMenuBtn
+            };
+            quickMenuBtn.Click += delegate
+            {
+                ContextMenu menu = new ContextMenu();
+                MenuItem openSettings = new MenuItem { Header = "设置…" };
+                openSettings.Click += delegate { HandoffToWorkspace(delegate { SettingsWindow.Open(trigger, settings, this, baseDir, SettingsWindow.Section.General); }); };
+                menu.Items.Add(openSettings);
+
+                MenuItem openAppearance = new MenuItem { Header = "外观与壁纸…" };
+                openAppearance.Click += delegate { HandoffToWorkspace(delegate { AppearanceDialog.Show(this, baseDir, settings, this, null); }); };
+                menu.Items.Add(openAppearance);
+
+                MenuItem openStartup = new MenuItem { Header = "启动项管理…" };
+                openStartup.Click += delegate { HandoffToWorkspace(delegate { StartupManagerWindow.Open(this, null); }); };
+                menu.Items.Add(openStartup);
+
+                MenuItem portableDirs = new MenuItem { Header = "便携软件扫描目录…" };
+                portableDirs.Click += delegate { ShowPortableRootsSheet(); };
+                menu.Items.Add(portableDirs);
+
+                menu.Items.Add(new Separator());
+                MenuItem singleClick = new MenuItem
+                {
+                    Header = "单击磁贴直接启动",
+                    IsCheckable = true,
+                    IsChecked = settings != null && settings.SingleClickLaunch,
+                    ToolTip = "开启后单击磁贴即可启动应用；按住拖动仍可排序"
+                };
+                singleClick.Click += delegate
+                {
+                    if (settings == null) return;
+                    settings.SingleClickLaunch = !settings.SingleClickLaunch;
+                    settings.Save();
+                    ShowToast(settings.SingleClickLaunch ? "已切换为单击启动磁贴" : "已恢复为双击启动磁贴");
+                };
+                menu.Items.Add(singleClick);
+
+                menu.PlacementTarget = quickMenuHost;
+                menu.IsOpen = true;
+            };
+            Grid.SetColumn(quickMenuHost, 3);
+            header.Children.Add(quickMenuHost);
 
             StackPanel winButtons = new StackPanel();
             winButtons.Orientation = Orientation.Horizontal;
             winButtons.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(winButtons, 3);
-            header.Children.Add(winButtons);
+            // 三个窗口按钮收进与搜索框同材质的胶囊：
+            // 直接浮在壁纸上时，浅色壁纸会把灰色字形吃掉（实测几乎看不见）；
+            // 共用搜索框的底色和发丝边，顶栏也从“输入框 + 三个散点”变成一组完整控件。
+            Border winButtonsHost = new Border();
+            winButtonsHost.Height = 36;
+            winButtonsHost.CornerRadius = new CornerRadius(winButtonsHost.Height / 2);
+            winButtonsHost.Background = Ui.SearchBg;
+            winButtonsHost.BorderBrush = Ui.Line;
+            winButtonsHost.BorderThickness = new Thickness(1);
+            winButtonsHost.Padding = new Thickness(2, 0, 2, 0);
+            winButtonsHost.VerticalAlignment = VerticalAlignment.Center;
+            winButtonsHost.Child = winButtons;
+            Grid.SetColumn(winButtonsHost, 4);
+            header.Children.Add(winButtonsHost);
 
             // 主面板的“最小化”不是系统任务栏最小化，而是收起到常驻四叶草；
             // 可再次点击四叶草或使用全局快捷键恢复。按 Windows 惯例放在最左侧。
@@ -190,12 +287,12 @@ namespace Clover
             // 为什么保留 navGrid 这个字段名：折叠、计数徽标、选中态等
             // 二十多处逻辑都引用它，改名等于全项目搜索替换，风险大于收益。
             // 结构变了但角色没变——它仍然是"分类导航容器"。
-            Grid body = new Grid();
+            Grid body = panelBody = new Grid();
             body.RowDefinitions.Add(new RowDefinition());
             body.RowDefinitions.Add(new RowDefinition());
             body.RowDefinitions.Add(new RowDefinition());
             body.RowDefinitions[0].Height = GridLength.Auto;                        // 分类条
-            body.RowDefinitions[1].Height = new GridLength(1);                      // 分隔线
+            body.RowDefinitions[1].Height = GridLength.Auto;                      // 分隔线 + 多入口提醒条
             body.RowDefinitions[2].Height = new GridLength(1, GridUnitType.Star);   // 内容
             Grid.SetRow(body, 1);   // 第 0 行 header、第 1 行 body、第 2 行 footer
 
@@ -229,19 +326,47 @@ namespace Clover
             // 明确跟随可视宽度，窄窗口或自定义桌面较多时才会产生真实的第二行。
             navStack.SetBinding(FrameworkElement.WidthProperty,
                 new System.Windows.Data.Binding("ActualWidth") { Source = navScroll });
+
+            // 滑动高亮胶囊层（放在 navScroll 底层、不拦截点击，保持 WrapPanel 直接在 ScrollViewer 内）
+            navIndicatorLayer = new Canvas { IsHitTestVisible = false, ClipToBounds = true };
+            navIndicatorShift = new TranslateTransform();
+            navIndicator = new Border
+            {
+                CornerRadius = new CornerRadius(15),
+                Background = Ui.Accent,
+                Visibility = Visibility.Collapsed,
+                RenderTransform = navIndicatorShift
+            };
+            navIndicatorLayer.Children.Add(navIndicator);
+            Grid.SetColumn(navIndicatorLayer, 1);
+            navGrid.Children.Add(navIndicatorLayer);
+
+            navScroll.PreviewMouseWheel += OnNavPreviewMouseWheel;
+            navStack.Loaded += delegate { SyncNavIndicator(false); };
+            navStack.SizeChanged += delegate { SyncNavIndicator(false); };
             Grid.SetColumn(navScroll, 1);
             navGrid.Children.Add(navScroll);
 
             Grid.SetRow(navGrid, 0);
             body.Children.Add(navGrid);
 
-            // 横向分隔线（原先是竖线）
+            // 横向分隔线 + 同软件多入口提醒条 + 跨页返回条（无内容时折叠占 0px）
+            StackPanel sepHost = new StackPanel();
             Border sep = new Border();
             sep.Height = 1;
             sep.Background = Ui.Line;
             sep.Margin = new Thickness(Ui.S.Md, 0, Ui.S.Md, 0);
-            Grid.SetRow(sep, 1);
-            body.Children.Add(sep);
+            sepHost.Children.Add(sep);
+            sepHost.Children.Add(BuildReturnBackBanner());
+            sepHost.Children.Add(BuildEntryGroupBanner());
+            stickyAlphaBarHost = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                Margin = new Thickness(Ui.S.Md, Ui.S.Xs, Ui.S.Md, 0)
+            };
+            sepHost.Children.Add(stickyAlphaBarHost);
+            Grid.SetRow(sepHost, 1);
+            body.Children.Add(sepHost);
 
             // 原侧栏任务列表在顶部横条布局中没有入口。不要为不可见功能创建
             // 控件树；taskStack 保持 null，旧能力即使被误调用也会立即返回。
@@ -251,6 +376,8 @@ namespace Clover
             contentScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             contentScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
             contentScroll.Padding = new Thickness(10, 4, 8, 6);
+            // 主面板不是 FluentWindow：不给样式会落回 17px 白轨经典滚动条。
+            contentScroll.Resources[typeof(ScrollBar)] = Ui.ThinScrollBarStyle();
             // WPF 默认滚轮按“行”瞬移，磁贴页会呈现明显的一格一格跳动。
             // 保留系统滚轮距离语义，但由短促、可中断的像素滚动呈现。
             contentScroll.PreviewMouseWheel += OnContentPreviewMouseWheel;
@@ -274,30 +401,36 @@ namespace Clover
             searchResultPanel = new StackPanel();
             searchResultPanel.Orientation = Orientation.Vertical;
             searchResultPanel.Visibility = Visibility.Collapsed;
+            // 宽窗口下结果行不铺满整屏：行太长时名称在最左、悬停底色拖到最右，
+            // 视线要横跨 900px 才能对应上一行。限制可读宽度并靠左与导航对齐。
+            searchResultPanel.MaxWidth = 760;
+            searchResultPanel.HorizontalAlignment = HorizontalAlignment.Left;
             searchResultPanel.MouseLeftButtonDown += OnContentBlankMouseLeftButtonDown;
             searchResults = new SearchResultList(searchResultPanel);
             // 注入应用清单：搜索时要先在这 119 个已扫描应用里匹配（支持拼音），
             // 否则拼音搜索（weixin/wx）在界面上永远搜不到 —— 磁贴被隐藏了，
             // 而 SystemSearch 不包含已扫描清单。
             searchResults.CatalogProvider = delegate { return catalog == null ? null : catalog.Apps; };
+            searchResults.PinnedFilesProvider = SearchPinnedFiles;
+            searchResults.EntryVariantLaunched = LaunchVariant;
+            searchResults.EntryVariantSelected = delegate(AppItem app, AppEntryVariant variant)
+            {
+                SetDefaultEntryVariant(app, variant);
+                if (searchBox != null && searchBox.Text.Trim().Length > 0) searchResults.Search(searchBox.Text.Trim());
+            };
             searchResults.RoleProvider = SearchRoleOf;
             searchResults.ClassificationChanged = ClassifySearchResult;
+            searchResults.SoftwareDetailsAction = SoftwareDetailsForSearchResult;
             searchResults.ResultAllowed = delegate(SearchResult result)
             {
-                if (result == null || AppClassification.IsNonAppEntry(result.Name, result.Path)) return false;
+                if (result == null) return false;
+                if (result.Source == "本地文件夹" || result.Source == "本地文件"
+                    || (result.Source != null && result.Source.StartsWith("桌面收纳", StringComparison.Ordinal)))
+                    return true;
+                if (AppClassification.IsNonAppEntry(result.Name, result.Path)) return false;
                 if (hiddenApps != null && hiddenApps.IsHidden(result.Path)) return false;
                 AppItem matched = FindSearchApp(result);
-                if (matched != null && matched.Hidden) return false;
-                if (catalog == null || result == null) return true;
-                foreach (AppItem app in catalog.Apps)
-                {
-                    if (!app.Hidden) continue;
-                    if (string.Equals(app.Path, result.Path, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals((app.Name ?? "").Trim(), (result.Name ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
-                        return false;
-                    // 不按共享宿主过滤：隐藏 IDLE 不能把其他 pythonw 应用一并屏蔽。
-                }
-                return true;
+                return matched == null || !matched.Hidden;
             };
             searchResults.UsageProvider = delegate(string path) { return usage == null ? 0 : usage.GetCount(path); };
             searchResults.LastUsedProvider = delegate(string path) { return usage == null ? 0 : usage.GetLast(path); };
@@ -321,11 +454,26 @@ namespace Clover
             tilePanel.AddHandler(UIElement.MouseDownEvent,
                 new MouseButtonEventHandler(OnContentBlankMouseLeftButtonDown), true);
             contentStack.Children.Add(tilePanel);
-            contentStack.Children.Add(searchResultPanel);
+            // 搜索结果放进一张半实底卡片：结果行是成段文字，直接铺在壁纸上时
+            // 亮壁纸配浅色字（或反之）几乎读不出来。卡片随结果层一起显示/隐藏，
+            // 结果行的父级不变，键盘导航与命中逻辑不受影响。
+            Border searchCard = new Border();
+            searchCard.CornerRadius = new CornerRadius(Ui.R.Md);
+            searchCard.Background = Ui.SolidBg;
+            searchCard.BorderBrush = Ui.Edge;
+            searchCard.BorderThickness = new Thickness(1);
+            searchCard.Padding = new Thickness(Ui.S.Xs);
+            searchCard.Margin = new Thickness(Ui.S.Xs, Ui.S.Xs, Ui.S.Xs, Ui.S.Sm);
+            searchCard.VerticalAlignment = VerticalAlignment.Top;
+            searchCard.SetBinding(UIElement.VisibilityProperty,
+                new System.Windows.Data.Binding("Visibility") { Source = searchResultPanel });
+            searchCard.Child = searchResultPanel;
+            contentStack.Children.Add(searchCard);
+            // 靠左 + 宽度跟随内容区（MaxWidth 再封顶）：单纯 Left 会让 StackPanel 缩成文字宽度。
+            searchResultPanel.SetBinding(FrameworkElement.WidthProperty,
+                new System.Windows.Data.Binding("ActualWidth") { Source = contentStack });
 
-            // 文件库与桌面收纳都是低频页面。它们的筛选行、画布、DropHint 和
-            // 列表控件在首次进入对应标签时由 Ensure*Surface 创建，首开面板不为
-            // 看不见的页面分配整棵 WPF 可视树。
+            // 软件管理和桌面收纳在首次进入时创建控件。
             ShowTileLoadingState("正在准备内容…");
 
             // ---- 拖拽插入标记（参考 GlassBoard 的 insertMarker）----
@@ -385,31 +533,30 @@ namespace Clover
             rescanAppsButton.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(rescanAppsButton, 1);
             footer.Children.Add(rescanAppsButton);
-            refreshFilesButton = MakeDeskToolButton("刷新", "刷新文件库（F5），保留筛选、选择和滚动位置", delegate
-            {
-                if (filesView != null) filesView.Refresh(true);
-            });
-            refreshFilesButton.Tag = "files-refresh";
-            refreshFilesButton.Visibility = Visibility.Collapsed;
-            refreshFilesButton.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(refreshFilesButton, 1);
-            footer.Children.Add(refreshFilesButton);
             footerCount = Ui.T("", 11, Ui.Sub);
             footerCount.HorizontalAlignment = HorizontalAlignment.Right;
+            footerCount.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(footerCount, 2);
             footer.Children.Add(footerCount);
-            Grid.SetRow(footer, 2);
-            grid.Children.Add(footer);
+            Border footerBar = new Border
+            {
+                Background = Brushes.Transparent,
+                BorderBrush = Ui.Line,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(2, 4, 2, 2),
+                Margin = new Thickness(Ui.S.Lg, 0, Ui.S.Lg, 4),
+                Child = footer
+            };
+            footer.Margin = new Thickness(0);
+            Grid.SetRow(footerBar, 2);
+            grid.Children.Add(footerBar);
 
-            // ---------------- 跨标签提示条宿主 ----------------
-            //
-            // 为什么单独一个容器：`filesUndoHost` 在 filesPanel 里面，
-            // 切到「桌面文件」页时整块被隐藏 —— 拖入提示会看不见。
-            //
-            // 叠在 footer 上方（第 1 行 body 的底部），不占布局空间：
-            // 用 VerticalAlignment=Bottom + Margin，空的时候高度为 0，
-            // 不挤压内容区。这样「文件」页的撤销条和拖入提示条各自独立，
-            // 互不顶掉。
+            // 面板内浮层抽屉宿主（跨全高度叠在最上层，默认折叠占 0px）
+            Grid sheetHost = BuildPanelSheetHost();
+            Grid.SetRowSpan(sheetHost, 3);
+            grid.Children.Add(sheetHost);
+
+            // 跨页面提示条叠在内容区底部，不占布局空间。
             toastHost = new StackPanel();
             toastHost.Orientation = Orientation.Vertical;
             toastHost.VerticalAlignment = VerticalAlignment.Bottom;
@@ -507,7 +654,7 @@ namespace Clover
             {
                 try
                 {
-                    if (!suppressScrollRecord &&
+                    if (!suppressScrollRecord && !tileRenderPending && current != SoftwareCategory &&
                         (e.VerticalChange != 0 || e.ExtentHeightChange != 0))
                         scrollOffsets[current] = contentScroll.VerticalOffset;
                     // Extent 变化通常来自内容刚建好，需要立即挂载首屏图标；
@@ -529,47 +676,6 @@ namespace Clover
 
         }
 
-        /// <summary>首次进入「文件库」时才创建完整表面。</summary>
-        void EnsureFilesSurface()
-        {
-            if (filesPanel != null || contentStack == null) return;
-
-            filesPanel = new StackPanel();
-            filesPanel.Orientation = Orientation.Vertical;
-            filesPanel.Visibility = Visibility.Collapsed;
-
-            filesChipRow = new WrapPanel();
-            filesChipRow.Orientation = Orientation.Horizontal;
-            filesChipRow.Margin = new Thickness(0, 0, 0, Ui.S.Xs);
-            filesPanel.Children.Add(filesChipRow);
-
-            filesDropHint = new DropHint("把文件夹拖进来", DropSpec.FolderHintText());
-            filesDropHint.Root.Margin = new Thickness(0, 0, 0, Ui.S.Sm);
-            filesPanel.Children.Add(filesDropHint.Root);
-
-            filesExtRow = new WrapPanel();
-            filesExtRow.Orientation = Orientation.Horizontal;
-            filesExtRow.Margin = new Thickness(0, 0, 0, Ui.S.Sm);
-            filesPanel.Children.Add(filesExtRow);
-
-            filesNotice = Ui.T("", 11, Ui.Sub);
-            filesNotice.Margin = new Thickness(2, 0, 0, Ui.S.Sm);
-            filesNotice.TextTrimming = TextTrimming.CharacterEllipsis;
-            filesNotice.TextWrapping = TextWrapping.NoWrap;
-            filesNotice.Visibility = Visibility.Collapsed;
-            filesPanel.Children.Add(filesNotice);
-
-            filesListPanel = new StackPanel();
-            filesListPanel.Orientation = Orientation.Vertical;
-            filesPanel.Children.Add(filesListPanel);
-
-            filesUndoHost = new StackPanel();
-            filesUndoHost.Orientation = Orientation.Vertical;
-            filesPanel.Children.Add(filesUndoHost);
-
-            InsertBeforeInteractionLayer(filesPanel);
-        }
-
         /// <summary>首次进入「桌面收纳」时才创建画布与操作表面。</summary>
         void EnsureDeskSurface()
         {
@@ -589,16 +695,39 @@ namespace Clover
             deskToolRow.Background = Brushes.Transparent;
             deskToolRow.MouseLeftButtonDown += OnContentBlankMouseLeftButtonDown;
             deskToolRow.Orientation = Orientation.Horizontal;
-            deskToolRow.Margin = new Thickness(0, 0, 0, Ui.S.Sm);
+            deskToolRow.Margin = new Thickness(0, 0, 0, Ui.S.Xs);
             Grid.SetRow(deskToolRow, 0);
             deskPanel.Children.Add(deskToolRow);
 
-            deskNotice = Ui.T("", 10.5, Ui.Sub);
+            deskNotice = Ui.T("", 11, Ui.Sub);
             deskNotice.TextWrapping = TextWrapping.Wrap;
-            deskNotice.Margin = new Thickness(0, 0, 0, Ui.S.Xs);
+            deskNotice.Margin = new Thickness(4, 2, 0, Ui.S.Sm);
             deskNotice.Visibility = Visibility.Collapsed;
             Grid.SetRow(deskNotice, 1);
             deskPanel.Children.Add(deskNotice);
+            BuildDeskRecoverySurface();
+
+            Grid deskContentGrid = new Grid();
+            deskContentGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            deskContentGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            pinnedFilesView = new PinnedFilesView(this, baseDir);
+            pinnedFilesView.OnCategoryChanged = delegate
+            {
+                SyncDeskCategoryVisibility();
+                UpdateDeskFooter();
+            };
+            pinnedFilesView.OnNotice = SetDeskNotice;
+            pinnedFilesView.OnExternalDragState = delegate(bool active)
+            {
+                dragOverPanel = active;
+                if (active) StopDragWatch();
+            };
+            pinnedFilesView.OnItemOpened = delegate { HidePanel(); };
+            pinnedFilesView.RunWithDialogGuard = RunModalGuard;
+            pinnedFilesView.OnDropDesktopItems = HandlePinnedDesktopDrop;
+            Grid.SetRow(pinnedFilesView.Root, 0);
+            deskContentGrid.Children.Add(pinnedFilesView.Root);
 
             deskCanvas = new Canvas();
             deskCanvas.Background = Brushes.Transparent;
@@ -606,13 +735,17 @@ namespace Clover
             deskCanvas.MinHeight = 240;
             deskCanvas.HorizontalAlignment = HorizontalAlignment.Stretch;
             deskCanvas.VerticalAlignment = VerticalAlignment.Stretch;
-            Grid.SetRow(deskCanvas, 2);
-            deskPanel.Children.Add(deskCanvas);
+            Grid.SetRow(deskCanvas, 1);
+            deskContentGrid.Children.Add(deskCanvas);
 
-            deskDropHint = new DropHint("把桌面内容拖到这里", "只收非应用内容；默认移动，按住 Ctrl 复制；外部文件来源请用文件库");
-            Grid.SetRow(deskDropHint.Root, 2);
+            deskDropHint = new DropHint("把桌面内容拖到这里", "支持桌面文件、文件夹与快捷方式。默认移动，按住 Ctrl 复制。");
+            Grid.SetRow(deskDropHint.Root, 1);
             Panel.SetZIndex(deskDropHint.Root, 5);
-            deskPanel.Children.Add(deskDropHint.Root);
+            deskContentGrid.Children.Add(deskDropHint.Root);
+
+            Grid.SetRow(deskContentGrid, 2);
+            deskPanel.Children.Add(deskContentGrid);
+            SyncDeskCategoryVisibility();
 
             deskOverlay = new Canvas();
             deskOverlay.IsHitTestVisible = false;
@@ -770,6 +903,7 @@ namespace Clover
         Button MakeHeaderButton(string glyph, Action action)
         {
             Button b = new Button();
+            // 32×32 圆形按钮，放在 36 高的胶囊内（上下各留 1px 边框 + 1px 呼吸）。
             b.Width = 32;
             b.Height = 32;
             b.VerticalAlignment = VerticalAlignment.Center;
@@ -778,11 +912,14 @@ namespace Clover
             b.BorderBrush = Brushes.Transparent;
             b.BorderThickness = new Thickness(0);
             b.Padding = new Thickness(0);
-            b.Margin = new Thickness(2, 0, 0, 0);
+            b.Margin = new Thickness(0);
             b.HorizontalContentAlignment = HorizontalAlignment.Center;
             b.VerticalContentAlignment = VerticalAlignment.Center;
-            b.Template = MakeButtonTemplate(Ui.R.Sm);
-            b.Content = MakeGlyph(glyph);
+            b.Template = MakeButtonTemplate(b.Height / 2);
+            TextBlock glyphText = MakeGlyph(glyph);
+            glyphText.FontSize = 11;
+            glyphText.Foreground = Ui.Fg;   // 胶囊底上用主文字色，保证对比度
+            b.Content = glyphText;
             b.Click += delegate { if (action != null) action(); };
             b.MouseEnter += delegate { if (!b.IsKeyboardFocused) b.Background = Ui.Hover; };
             b.MouseLeave += delegate { if (!b.IsKeyboardFocused) b.Background = Brushes.Transparent; };

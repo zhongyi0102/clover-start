@@ -98,6 +98,7 @@ namespace Clover
                 Check(candidates.Count == 4 && candidates.Count(c => c.SuggestOnTile) == 1, "通用launcher、IDE辅助和非独立hans词不触发主动标识");
                 Check(candidates.Single(c => c.Executable == generic).Evidence.Contains("内部辅助"), "不明启动器只保留手动核对并解释可能是辅助程序");
                 Check(LaunchEntries.Load(temp).Count == 1, "发现候选不自动保存或运行");
+                Refused(delegate { LaunchEntries.Remove(temp, entry.Id, oldRevision); }, "移除前核对修订号，不删已重新编辑的入口");
                 LaunchEntries.Remove(temp, LaunchEntries.Load(temp)[0]);
                 Check(LaunchEntries.Load(temp).Count == 0 && File.Exists(launcher) && File.Exists(primary), "移除仅删除面板定义，不删EXE或原入口");
                 data["version"] = 99; JsonIO.WriteAtomicStrict(config, serializer.Serialize(data));

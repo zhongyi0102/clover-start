@@ -46,8 +46,10 @@ namespace Clover
                 VirtualDesks desks = new VirtualDesks(baseDir);
                 desks.Load();
                 if (string.IsNullOrEmpty(desks.Root)) desks.Root = VirtualDesks.DefaultRoot(baseDir);
-                desks.EnsureDesk(PanelWindow.VirtualDesktopCategory);
-                return desks.FolderOf(PanelWindow.VirtualDesktopCategory);
+                string previousVolume = desks.VolumeId;
+                if (desks.EnsureDesk(PanelWindow.VirtualDesktopCategory) == null) return null;
+                if (previousVolume != desks.VolumeId && !desks.SaveChecked(true)) return null;
+                return desks.StorageProblem(PanelWindow.VirtualDesktopCategory) == null ? desks.FolderOf(PanelWindow.VirtualDesktopCategory) : null;
             }, IsPanelApplication, desktopCleaner.CleanManual);
             desktopWorkspace.OnCompleted = delegate(DesktopWorkspace.Result result)
             {

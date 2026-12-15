@@ -98,7 +98,7 @@ namespace Clover
             List<AppItem> result = AppDedup.Merge(start, reg, null, st);
 
             Check(result.Count == 2, "名称和发布者相同但完整目标不同仍保留两条", "实际 " + result.Count);
-            Check(st.MergedByNamePublisher == 0, "有效目标不退回名称发布者合并", "实际 " + st.MergedByNamePublisher);
+            Check(st.MergedByPath == 0, "有效目标不退回名称发布者合并");
             Console.WriteLine();
         }
 
@@ -120,7 +120,7 @@ namespace Clover
             List<AppItem> result = AppDedup.Merge(start, reg, null, st);
 
             Check(result.Count == 2, "同名不同发布者保留 2 条", "实际 " + result.Count);
-            Check(st.MergedByNamePublisher == 0, "统计: 未按名称合并", "实际 " + st.MergedByNamePublisher);
+            Check(st.MergedByPath == 0, "统计: 未合并不同应用");
             Console.WriteLine();
         }
 
@@ -393,7 +393,7 @@ namespace Clover
             List<AppItem> result = AppDedup.Merge(start, reg, null, st);
 
             Check(result.Count == 2, "同名但 exe 名不同保留 2 条", "实际 " + result.Count);
-            Check(st.MergedByNameOnly == 0, "统计: 名称兜底未合并", "实际 " + st.MergedByNameOnly);
+            Check(st.MergedByPath == 0, "统计: 未按名称合并不同程序");
             Console.WriteLine();
         }
 
@@ -415,7 +415,7 @@ namespace Clover
             List<AppItem> result = AppDedup.Merge(start, reg, null, st);
 
             Check(result.Count == 2, "同名同EXE文件名但不同目录保留两条", "实际 " + result.Count);
-            Check(st.MergedByNameOnly == 0, "完整目标不同不按名称兜底", "实际 " + st.MergedByNameOnly);
+            Check(st.MergedByPath == 0, "完整目标不同不按名称兜底");
             Console.WriteLine();
         }
 

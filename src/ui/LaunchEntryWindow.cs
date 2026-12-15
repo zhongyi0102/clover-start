@@ -42,6 +42,7 @@ namespace Clover
         internal bool IsEditing { get { return pages.Children[1].Visibility == Visibility.Visible; } }
         internal bool Ready { get { return initialized && !busy; } }
         readonly LaunchEntryOpenIntent initialIntent;
+        Task refreshTask;
         readonly TextBlock formTitle = Ui.T("添加启动方式", 16, Ui.Fg);
         readonly TextBlock candidateEvidence = Ui.T("", 12, Ui.Sub);
         readonly Button back, manage;
@@ -138,7 +139,7 @@ namespace Clover
                 information.Children.Add(reviewList); information.Children.Add(detail); reviewList.SelectedIndex = 0;
             }
             var versions = PanelAppIdentity.Alternatives(allApps, sourceOwner);
-            if (versions.Select(LaunchEntries.Target).Select(AppPaths.Normalize).Distinct().Count() > 1)
+            if (versions.Select(LaunchEntries.Group).Distinct().Count() > 1)
             {
                 information.Children.Add(Ui.T("此应用的其他版本／位置", 16, Ui.Fg));
                 var versionList = new ListBox { ItemsSource = versions.Select(a => LaunchEntries.Label(a) + "\n" + LaunchEntries.Target(a)).ToArray(),
@@ -194,25 +195,98 @@ namespace Clover
             WrapPanel toolbar = new WrapPanel(); toolbar.Children.Add(ActionButton("添加启动方式…", delegate { Edit(null); })); toolbar.Children.Add(ActionButton("刷新核对", async delegate { await RefreshAsync(); }));
             Grid.SetRow(toolbar, 1); overview.Children.Add(toolbar); pages.Children.Add(overview);
             Entries.SelectionChanged += delegate { UpdateSelectionActions(); }; Candidates.SelectionChanged += delegate { UpdateSelectionActions(); };
-            form.Children.Add(formTitle); candidateEvidence.TextWrapping = TextWrapping.Wrap; candidateEvidence.Margin = new Thickness(0, Ui.S.Sm, 0, Ui.S.Md);
+            formTitle.Margin = new Thickness(0, 0, 0, Ui.S.Sm);
+            form.Children.Add(formTitle);
+            candidateEvidence.TextWrapping = TextWrapping.Wrap; candidateEvidence.Margin = new Thickness(0, 0, 0, Ui.S.Md);
             candidateEvidence.Visibility = Visibility.Collapsed; form.Children.Add(candidateEvidence);
-            Name = Field("显示名称", owner.Name); Purpose = Field("用途标识（如汉化启动、工作配置）", "自定义启动");
-            Target = Field("本地 EXE（参数单独填写）", "");
-            form.Children.Add(ActionButton("选择程序…", delegate
+
+            // 显示名称 + 用途标识并排两列，节省纵向空间
+            Grid identityRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            identityRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            identityRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            identityRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            StackPanel nameCol = new StackPanel();
+            Name = MakeField(nameCol, "显示名称", owner.Name, "面板上显示的名称");
+            identityRow.Children.Add(nameCol);
+            StackPanel purposeCol = new StackPanel();
+            Purpose = MakeField(purposeCol, "用途标识", "自定义启动", "如汉化启动、工作配置");
+            Grid.SetColumn(purposeCol, 2);
+            identityRow.Children.Add(purposeCol);
+            form.Children.Add(identityRow);
+
+            // 程序路径：输入框与「选择程序…」「用原程序」按钮同行，支持拖放 .exe / .lnk
+            DockPanel targetHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            TextBlock dropHint = Ui.T("支持直接拖入 .exe 或快捷方式", 11, Ui.Sub);
+            dropHint.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(dropHint, Dock.Right);
+            targetHeader.Children.Add(dropHint);
+            targetHeader.Children.Add(Ui.T("程序路径", 12.5, Ui.Fg));
+            form.Children.Add(targetHeader);
+
+            DockPanel targetRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            string ownerTarget = LaunchEntries.ApplicationTarget(sourceOwner);
+            Button browseBtn = ActionButton("选择程序…", delegate
             {
                 var picker = new Microsoft.Win32.OpenFileDialog { Filter = "本地应用 (*.exe)|*.exe", CheckFileExists = true };
                 if (picker.ShowDialog(Dialog) == true) { Target.Text = picker.FileName; Directory.Text = Path.GetDirectoryName(picker.FileName); }
-            }));
-            Arguments = Field("启动参数（需要核对工具说明，不猜测）", ""); Directory = Field("起始位置", "");
+            });
+            browseBtn.Margin = new Thickness(6, 0, 0, 0);
+            DockPanel.SetDock(browseBtn, Dock.Right);
+            targetRow.Children.Add(browseBtn);
+            if (!string.IsNullOrEmpty(ownerTarget) && File.Exists(ownerTarget))
+            {
+                Button useOrigin = ActionButton("用原程序", delegate
+                {
+                    Target.Text = ownerTarget;
+                    Directory.Text = Path.GetDirectoryName(ownerTarget);
+                });
+                useOrigin.Margin = new Thickness(6, 0, 0, 0);
+                useOrigin.ToolTip = "填入原应用路径：" + ownerTarget;
+                DockPanel.SetDock(useOrigin, Dock.Right);
+                targetRow.Children.Add(useOrigin);
+            }
+            Target = MakeTextBox("", "本地 EXE 路径（参数单独填写）", "本地 EXE（参数单独填写）");
+            targetRow.Children.Add(Target);
+            form.Children.Add(targetRow);
+
+            Arguments = Field("启动参数", "", "可选，按工具说明填写（不自动猜测）");
+            Directory = Field("起始位置", "", "默认使用程序所在目录");
             form.Children.Add(ManualCandidates);
             form.Children.Add(editorInfo);
-            WrapPanel editActions = new WrapPanel(); save = ActionButton("保存面板入口", async delegate { await SaveAsync(); }); editActions.Children.Add(save);
+
+            // 底部固定操作栏：加顶部分隔线，主操作使用强调色突出
+            WrapPanel editActions = new WrapPanel();
+            save = ActionButton("保存面板入口", async delegate { await SaveAsync(); });
+            save.Background = Ui.Accent; save.BorderBrush = Ui.Accent;
+            save.Content = Ui.T("保存面板入口", 12, System.Windows.Media.Brushes.White, FontWeights.SemiBold);
+            editActions.Children.Add(save);
             back = ActionButton("取消", async delegate { await BackAsync(); }); editActions.Children.Add(back);
             manage = ActionButton("管理已添加的启动方式…", async delegate { await ShowManagementAsync(); }); editActions.Children.Add(manage);
             editActions.Children.Add(ActionButton("测试启动…", async delegate { await TestLaunchAsync(); }));
+
+            Border footerBar = new Border
+            {
+                BorderBrush = Ui.Line,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 8, 0, 0),
+                Margin = new Thickness(0, 6, 0, 0),
+                Child = editActions
+            };
+
             // Footer actions remain reachable even when a small display scrolls the form.
-            DockPanel editor = new DockPanel(); DockPanel.SetDock(editActions, Dock.Bottom); editor.Children.Add(editActions);
-            formPage = new ScrollViewer { Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }; editor.Children.Add(formPage);
+            DockPanel editor = new DockPanel { AllowDrop = true };
+            editor.DragEnter += OnFormDragOver;
+            editor.DragOver += OnFormDragOver;
+            editor.Drop += OnFormDrop;
+            DockPanel.SetDock(footerBar, Dock.Bottom); editor.Children.Add(footerBar);
+            formPage = new ScrollViewer
+            {
+                Content = form,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(0, 2, 14, 8)
+            };
+            editor.Children.Add(formPage);
             editor.Visibility = Visibility.Collapsed; pages.Children.Add(editor);
             foreach (TextBox field in new[] { Name, Purpose, Target, Arguments, Directory }) field.TextChanged += delegate { dirty = true; };
             Dialog.Closing += async delegate(object sender, System.ComponentModel.CancelEventArgs e)
@@ -304,15 +378,75 @@ namespace Clover
                 if (name == "核对所选候选…") button.IsEnabled = !busy && Candidates.SelectedItem is LaunchEntries.Candidate;
             }
         }
-        TextBox Field(string label, string value)
+        void OnFormDragOver(object sender, DragEventArgs e)
         {
-            form.Children.Add(Ui.T(label, 13, Ui.Fg));
-            TextBox field = new TextBox { Text = value, MinHeight = 32, Margin = new Thickness(0, 4, 0, 12), Background = Ui.SearchBg, Foreground = Ui.Fg };
-            AutomationProperties.SetName(field, label); form.Children.Add(field); return field;
+            if (busy || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null || files.Length == 0) return;
+            string ext = Path.GetExtension(files[0] ?? "").ToLowerInvariant();
+            if (ext == ".exe" || ext == ".lnk") { e.Effects = DragDropEffects.Copy; e.Handled = true; }
+        }
+        void OnFormDrop(object sender, DragEventArgs e)
+        {
+            if (busy || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null || files.Length == 0) return;
+            string dropped = files[0];
+            if (string.IsNullOrWhiteSpace(dropped) || !File.Exists(dropped)) return;
+            string ext = Path.GetExtension(dropped).ToLowerInvariant();
+            if (ext == ".exe")
+            {
+                Target.Text = dropped;
+                Directory.Text = Path.GetDirectoryName(dropped);
+                Status.Text = "已填入拖入的程序路径；请核对用途和参数，保存不运行。";
+                e.Handled = true;
+            }
+            else if (ext == ".lnk")
+            {
+                string resolved = ShortcutResolver.Resolve(dropped);
+                if (!string.IsNullOrEmpty(resolved) && resolved.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    Target.Text = resolved;
+                    Directory.Text = Path.GetDirectoryName(resolved);
+                    Status.Text = "已从快捷方式解析目标程序；请核对参数后保存。";
+                    e.Handled = true;
+                }
+            }
+        }
+        static TextBox MakeTextBox(string value, string placeholder, string accessibleName)
+        {
+            Wpf.Ui.Controls.TextBox field = new Wpf.Ui.Controls.TextBox
+            {
+                Text = value,
+                PlaceholderText = placeholder,
+                MinHeight = 32,
+                Background = Ui.SearchBg,
+                Foreground = Ui.Fg,
+                CaretBrush = Ui.Fg,
+                BorderBrush = Ui.Line
+            };
+            AutomationProperties.SetName(field, accessibleName);
+            return field;
+        }
+        static TextBox MakeField(Panel host, string label, string value, string placeholder)
+        {
+            host.Children.Add(Ui.T(label, 12.5, Ui.Fg));
+            TextBox field = MakeTextBox(value, placeholder, label);
+            field.Margin = new Thickness(0, 4, 0, 0);
+            host.Children.Add(field);
+            return field;
+        }
+        TextBox Field(string label, string value, string placeholder = "")
+        {
+            form.Children.Add(Ui.T(label, 12.5, Ui.Fg));
+            TextBox field = MakeTextBox(value, placeholder, label);
+            field.Margin = new Thickness(0, 4, 0, 10);
+            form.Children.Add(field);
+            return field;
         }
         Button ActionButton(string label, Action action)
         {
-            Button button = new Button { Content = Ui.T(label, 12, Ui.Fg), Margin = new Thickness(0, 8, 8, 8), Padding = new Thickness(10, 6, 10, 6) };
+            Button button = new Button { Content = Ui.T(label, 12, Ui.Fg), Margin = new Thickness(0, 4, 8, 4), Padding = new Thickness(12, 6, 12, 6), Cursor = Cursors.Hand };
             button.Template = UiButtons.Template(Ui.R.Sm); button.Background = Ui.SearchBg; button.BorderBrush = Ui.Line; button.BorderThickness = new Thickness(1);
             AutomationProperties.SetName(button, label); button.Click += delegate { if (!busy) action(); }; actions.Add(button); return button;
         }
@@ -324,14 +458,21 @@ namespace Clover
         }
         internal bool IsBusy { get { return busy; } }
         internal bool Dirty { get { return dirty; } }
-        internal async Task RefreshAsync()
+        internal Task RefreshAsync()
         {
-            if (busy || closed) return; Busy(true);
+            if (refreshTask != null && !refreshTask.IsCompleted) return refreshTask;
+            if (busy || closed) return Task.FromResult(false);
+            refreshTask = RefreshCoreAsync();
+            return refreshTask;
+        }
+        async Task RefreshCoreAsync()
+        {
+            Busy(true);
             string selectedEntry = (Entries.SelectedItem as LaunchEntries.Entry) == null ? null : ((LaunchEntries.Entry)Entries.SelectedItem).Id;
             string selectedCandidate = (Candidates.SelectedItem as LaunchEntries.Candidate) == null ? null : ((LaunchEntries.Candidate)Candidates.SelectedItem).Executable;
             try
             {
-                var entries = await StartupManager.RunSta(delegate { return LaunchEntries.Load(baseDir).Where(e => AppPaths.Normalize(e.Owner) == LaunchEntries.Group(owner)).ToList(); });
+                var entries = await StartupManager.RunSta(delegate { return LaunchEntries.Load(baseDir).Where(e => LaunchEntries.IsOwner(sourceOwner, e.Owner)).ToList(); });
                 var candidates = await StartupManager.RunSta(delegate { return LaunchEntries.Discover(sourceOwner); });
                 if (closed) return;
                 Entries.ItemsSource = entries; Candidates.ItemsSource = candidates;
@@ -346,12 +487,12 @@ namespace Clover
                 Status.Text = "此应用：已添加 " + entries.Count + " 种启动方式，" + candidates.Count + " 个候选待核对。保存不运行程序。";
             }
             catch (Exception ex) { if (!closed) Status.Text = "核对未完成：" + ex.Message; }
-            finally { Busy(false); }
+            finally { refreshTask = null; Busy(false); }
         }
         internal void Edit(LaunchEntries.Entry entry, bool returnToManagement = true)
         {
             if (busy) return;
-            if (entry != null && AppPaths.Normalize(entry.Owner) != LaunchEntries.Group(owner))
+            if (entry != null && !LaunchEntries.IsOwner(sourceOwner, entry.Owner))
             { Status.Text = "该入口属于其他应用，不能在当前应用中编辑。"; return; }
             editing = entry; returnToList = returnToManagement;
             overviewInfo.Content = null; editorInfo.Content = AppInfo; AppInfo.IsExpanded = false;
@@ -369,7 +510,7 @@ namespace Clover
         LaunchEntries.Entry Definition()
         {
             return new LaunchEntries.Entry { Id = editing == null ? Guid.NewGuid().ToString("N") : editing.Id,
-                Owner = LaunchEntries.Group(owner), OwnerName = owner.Name, Name = Name.Text.Trim(), Purpose = Purpose.Text.Trim(),
+                Owner = editing == null ? LaunchEntries.Group(owner) : editing.Owner, OwnerName = owner.Name, Name = Name.Text.Trim(), Purpose = Purpose.Text.Trim(),
                 Executable = Target.Text, Arguments = Arguments.Text, Directory = Directory.Text };
         }
         async Task TestLaunchAsync()
@@ -411,7 +552,7 @@ namespace Clover
             catch (LaunchEntries.DuplicateEntryException ex)
             {
                 Busy(false);
-                if (AppPaths.Normalize(ex.Existing.Owner) == LaunchEntries.Group(owner)) { Edit(ex.Existing, returnToList); Status.Text = ex.Message; }
+                if (LaunchEntries.IsOwner(sourceOwner, ex.Existing.Owner)) { Edit(ex.Existing, returnToList); Status.Text = ex.Message; }
                 else Status.Text = "此启动方式已在其他应用下添加，未重复保存。请从对应应用打开；当前输入已保留。";
             }
             catch (Exception ex) { Status.Text = "未保存：" + ex.Message; Target.Focus(); }

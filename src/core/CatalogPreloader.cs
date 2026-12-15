@@ -31,7 +31,7 @@ namespace Clover
         {
             "apps.json", "manual-apps.json", "registry-apps.json", "store-apps.json",
             "category-overrides.json", "hidden-apps.json", "settings.json",
-            "migration-category-hidden.json", "category-rules.tsv"
+            "migration-category-hidden.json", "category-rules.tsv", "entry-defaults.json"
         };
 
         public static void WarmAsync(string baseDir)
@@ -104,6 +104,7 @@ namespace Clover
                         if (ownGeneration == generation
                             && string.Equals(warmingKey, key, StringComparison.OrdinalIgnoreCase))
                             warmingKey = null;
+                        Monitor.PulseAll(gate);
                     }
                 }
             });
@@ -117,6 +118,33 @@ namespace Clover
             {
                 Log.Diagnostic("主面板命中 Catalog 预热快照");
                 return hit;
+            }
+            // 若后台预热正在加载同一目录，短等其完成（最多 1500ms）以免 UI 线程再同步跑一遍 Catalog.Load。
+            if (!string.IsNullOrEmpty(baseDir))
+            {
+                string full = null;
+                try { full = Path.GetFullPath(baseDir); } catch { }
+                if (full != null)
+                {
+                    string expectedKey = full + "\n" + InputSignature(full);
+                    Stopwatch waitSw = Stopwatch.StartNew();
+                    lock (gate)
+                    {
+                        while (string.Equals(warmingKey, expectedKey, StringComparison.OrdinalIgnoreCase)
+                            && waitSw.ElapsedMilliseconds < 1500)
+                        {
+                            int remain = (int)(1500 - waitSw.ElapsedMilliseconds);
+                            if (remain <= 0) break;
+                            Monitor.Wait(gate, remain);
+                        }
+                    }
+                    hit = TryTake(baseDir);
+                    if (hit != null)
+                    {
+                        Log.Diagnostic("主面板等待并命中 Catalog 预热快照（等待 " + waitSw.ElapsedMilliseconds + "ms）");
+                        return hit;
+                    }
+                }
             }
             Stopwatch sw = Stopwatch.StartNew();
             Catalog loaded = Catalog.Load(baseDir);

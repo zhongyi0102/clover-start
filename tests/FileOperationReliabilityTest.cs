@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -70,8 +69,6 @@ namespace Clover
             Directory.CreateDirectory(root);
             FileOps.IFileSystem previous = FileOps.Fs;
             Application app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            Window window = null;
-            FilesTabView view = null;
             BlockingFs fs = null;
             try
             {
@@ -131,50 +128,6 @@ namespace Clover
                 Check(FileOps.ReconcileDelete(batch, reported).Count == 500, "日志写失败不改变成功回执");
                 FileOps.LogBatchWritten = delegate { };
 
-                FileFolders folders = FileFolders.Load(root); folders.Add(folder);
-                Settings settings = Settings.Load(root); settings.FilesSort = "name:asc";
-                StackPanel content = new StackPanel(), list = new StackPanel();
-                WrapPanel chips = new WrapPanel(), extensions = new WrapPanel();
-                TextBlock notice = new TextBlock(); TextBox focus = new TextBox { Text = "新页面焦点" };
-                content.Children.Add(chips); content.Children.Add(extensions); content.Children.Add(notice);
-                content.Children.Add(list); content.Children.Add(focus);
-                window = new Window { Content = content, Width = 500, Height = 400 };
-                window.Show(); Ui.ApplyTheme(Ui.ThemeMode.Light);
-                view = new FilesTabView(null, settings, root, chips, extensions, list, notice, null);
-                view.OnEnter(); view.Refresh(true);
-                Check(Until(() => view.Status != "更新中…") && view.TestRowCount() == 2, "真实文件页夹具完成异步扫描");
-                view.HandleKey(Key.Down, ModifierKeys.None);
-                fs = new BlockingFs(); FileOps.Fs = fs;
-                view.ConfirmAndDelete();
-                Check(Until(() => fs.Entered.WaitOne(0)) && view.DeletePending && view.Status.Contains("回收站"),
-                    "文件页挂起删除期间有忙状态，消息泵可继续处理");
-                view.ConfirmAndDelete();
-                Check(fs.Calls == 1, "挂起删除期间重复Delete不重入");
-                view.ApplyFilter("b.txt"); view.HandleKey(Key.Down, ModifierKeys.None);
-                view.OnLeave(); focus.Focus();
-                fs.Release.Set();
-                Check(Until(() => !view.DeletePending), "离开页面后的删除结果完成收尾");
-                HashSet<string> selected = (HashSet<string>)typeof(FilesTabView).GetField("selected",
-                    BindingFlags.Instance | BindingFlags.NonPublic).GetValue(view);
-                Check(selected.Contains(second) && selected.Count == 1 && focus.IsKeyboardFocused,
-                    "迟到成功回执不覆盖新选择或抢回旧页面焦点");
-
-                view.OnEnter(); view.ApplyFilter("a.txt"); view.HandleKey(Key.Down, ModifierKeys.None);
-                fs = new BlockingFs { Denied = true }; FileOps.Fs = fs;
-                view.ConfirmAndDelete(); Until(() => fs.Entered.WaitOne(0));
-                view.OnLeave(); fs.Release.Set();
-                Check(Until(() => !view.DeletePending) && fs.ElevatedCalls == 0,
-                    "离开页面后权限失败不弹提权或启动第二批");
-
-                view.OnEnter(); view.ApplyFilter("a.txt"); view.HandleKey(Key.Down, ModifierKeys.None);
-                fs = new BlockingFs(); FileOps.Fs = fs;
-                view.ConfirmAndDelete(); Until(() => fs.Entered.WaitOne(0));
-                view.Dispose(); fs.Release.Set();
-                Check(Until(() => !view.DeletePending) && fs.ElevatedCalls == 0,
-                    "页面Dispose后的回执仅完成后台日志，不再访问已清理控件");
-                view = new FilesTabView(null, settings, root, chips, extensions, list, notice, null);
-                view.OnEnter(); view.Refresh(true); Until(() => view.Status != "更新中…");
-
                 FaultRecovery recovery = new FaultRecovery(); List<string> stages = new List<string>();
                 recovery.Handle(() => stages.Add("record"), () => stages.Add("stop"), () => stages.Add("restore"),
                     delegate { stages.Add("choose"); recovery.Handle(null, null, null, null, () => stages.Add("duplicate")); return true; },
@@ -220,10 +173,13 @@ namespace Clover
 
                 string repo = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
                 string program = File.ReadAllText(Path.Combine(repo, "src", "ui", "Program.cs"));
-                Check(program.IndexOf("instanceMutex.Dispose()", StringComparison.Ordinal)
-                    < program.IndexOf("if (ErrorLog.Recovery.RestartRequested)", StringComparison.Ordinal)
-                    && program.Contains("--safe-mode --show"), "安全重启命令在旧实例释放互斥锁之后");
-                Check(program.Contains("ErrorLog.Recovery.RestartRequested && drained"), "未排空文件工作时不自动重启新实例");
+                int release = program.IndexOf("instanceMutex.Dispose()", StringComparison.Ordinal);
+                int restart = program.IndexOf("if (restartArgs != null && drained)", StringComparison.Ordinal);
+                int launch = program.IndexOf("Process.Start(new ProcessStartInfo(typeof(Program).Assembly.Location, restartArgs)", StringComparison.Ordinal);
+                Check(release >= 0 && release < restart && restart < launch && program.Contains("--safe-mode --show")
+                    && program.Contains("--show --profile-restore-result"), "安全与备份恢复重启都在旧实例释放互斥锁之后");
+                Check(program.IndexOf("FileOperationLifetime.WaitForPending(2000)", StringComparison.Ordinal) < restart
+                    && program.Contains("else if (restartArgs != null)"), "未排空文件工作时不自动重启新实例");
 
                 bool persisted = false, restoreUi = false; ApartmentState persistApartment = ApartmentState.Unknown;
                 ErrorLog.ShuttingDown = true;
@@ -233,11 +189,12 @@ namespace Clover
                     && persistApartment == ApartmentState.STA && !restoreUi, "撤销后台持久收尾不依赖关停后的UI回调");
                 ErrorLog.ShuttingDown = false;
 
-                fs = new BlockingFs(); FileOps.Fs = fs;
-                view.OnEnter(); view.ApplyFilter("a.txt"); view.HandleKey(Key.Down, ModifierKeys.None);
-                view.ConfirmAndDelete(); Until(() => fs.Entered.WaitOne(0));
+                FileOps.Init(root);
+                fs = new BlockingFs { Denied = true }; FileOps.Fs = fs;
+                var pending = FileOps.DeleteAsync(new List<string> { first }, null, IntPtr.Zero);
+                Check(Until(() => fs.Entered.WaitOne(0)), "关停前文件批次已进入后台");
                 ErrorLog.ShuttingDown = true; FileOps.RequestShutdown(); fs.Release.Set();
-                Check(Until(() => !view.DeletePending) && fs.ElevatedCalls == 0, "关停期间结果不再更新UI或提权");
+                Check(Until(() => pending.IsCompleted) && fs.ElevatedCalls == 0, "关停时完成已发出的文件操作，不追加提权");
                 operation = FileOps.DeleteAsync(new List<string> { first }, null, IntPtr.Zero, true);
                 Check(operation.IsCompleted && operation.Result.Status == FileOps.OpStatus.Canceled && fs.Calls == 1,
                     "关停后拒绝新文件批次且不调用Shell");
@@ -247,7 +204,6 @@ namespace Clover
             {
                 if (fs != null) fs.Release.Set(); FileOps.WaitForPending(5000);
                 FileOps.Fs = previous; FileOps.LogBatchWritten = delegate { };
-                if (view != null) view.Dispose(); if (window != null) window.Close();
                 ErrorLog.ShuttingDown = false; app.Shutdown();
                 // root is an explicit unique test directory under the OS temp directory.
                 try { Directory.Delete(root, true); } catch { }

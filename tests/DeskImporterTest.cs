@@ -43,6 +43,7 @@ namespace Clover
                 TestVerifyMove();
                 TestIsFromDesktop();
                 TestImportMode();
+                TestManualShortcutDrop();
             }
             catch (Exception ex)
             {
@@ -460,6 +461,54 @@ namespace Clover
                 }
                 finally { Clean(src); Clean(dst); }
             }
+
+            Console.WriteLine();
+        }
+
+        // ---------- 13. 手动拖入 .lnk 快捷方式（含空 WorkingDirectory 保护） ----------
+        static void TestManualShortcutDrop()
+        {
+            Console.WriteLine("--- 13. 手动拖入 .lnk 快捷方式 ---");
+
+            string src = NewDir("lnk-src");
+            string dst = NewDir("lnk-dst");
+            try
+            {
+                string notepad = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "notepad.exe");
+                string lnk = Path.Combine(src, "我的工具箱.lnk");
+                string rawExe = Path.Combine(src, "tool.exe");
+                File.WriteAllText(rawExe, "stub");
+
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                object shell = Activator.CreateInstance(shellType);
+                object sc = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+                sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { notepad });
+                sc.GetType().InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { "" });
+                sc.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+
+                // 默认规则（自动一键收纳）仍跳过应用快捷方式
+                DropSpec.Validation autoVal = DropSpec.ForDesk().Validate(new string[] { lnk, rawExe });
+                Check(autoVal.Accepted.Count == 0 && autoVal.RejectedItems.Count == 2,
+                    "默认 ForDesk 仍跳过应用 .lnk 与裸 .exe");
+
+                // 手动拖入规则允许 .lnk，仍拒裸 .exe
+                DropSpec.Validation manVal = DropSpec.ForManualDesk().Validate(new string[] { lnk, rawExe });
+                Check(manVal.Accepted.Count == 1 && manVal.RejectedItems.Count == 1,
+                    "★ForManualDesk 接受应用 .lnk、拒绝裸 .exe");
+
+                DeskImporter.Result r = DeskImporter.Import(
+                    new string[] { lnk, rawExe }, dst, DropSpec.ForManualDesk(), DeskImporter.ImportMode.Move);
+                string movedLnk = Path.Combine(dst, "我的工具箱.lnk");
+                Check(r.AllOk && r.ImportedCount == 1 && r.SkippedCount == 1, "★手动拖入移入 .lnk 并跳过 .exe");
+                Check(!File.Exists(lnk) && File.Exists(movedLnk), "★桌面 .lnk 已移入目标目录");
+                Check(r.Moved.Count == 1 && string.Equals(r.Moved[0].To, movedLnk, StringComparison.OrdinalIgnoreCase),
+                    "★Result.Moved 记录源→目标路径");
+
+                string wd = DesktopContentRules.ShortcutProperty(movedLnk, "WorkingDirectory");
+                Check(string.Equals((wd ?? "").TrimEnd('\\'), src.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase),
+                    "★空 WorkingDirectory 移动前已自动补齐为原目录", wd);
+            }
+            finally { Clean(src); Clean(dst); }
 
             Console.WriteLine();
         }

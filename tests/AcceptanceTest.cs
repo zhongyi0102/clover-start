@@ -224,10 +224,10 @@ namespace Clover
             {
                 if (panel.TestTileCount() != 0)
                     return "显示前已经创建了 " + panel.TestTileCount() + " 块磁贴";
-                if (panel.TestFilesSurfaceCreated()) return "显示前已创建文件库表面";
+                if (panel.TestSoftwareView != null) return "显示前已创建软件管理表面";
                 if (panel.TestDeskSurfaceCreated()) return "显示前已创建桌面收纳表面";
                 if (panel.TestHasMiniBar()) return "默认关闭时已创建迷你任务栏";
-                return "ok（磁贴/文件库/桌面收纳/迷你任务栏均未提前创建）";
+                return "ok（磁贴/软件管理/桌面收纳/迷你任务栏均未提前创建）";
             });
 
             // WPF 的窗口在 Show 之前，可视化树不完整（子元素尚未应用到 VisualTree），
@@ -256,7 +256,7 @@ namespace Clover
 
             Verify("★首屏完成后低频页面仍未创建", delegate
             {
-                if (panel.TestFilesSurfaceCreated()) return "未进入文件库就创建了表面";
+                if (panel.TestSoftwareView != null) return "未进入软件管理就创建了表面";
                 if (panel.TestDeskSurfaceCreated()) return "未进入桌面收纳就创建了表面";
                 return "ok（只完成应用磁贴）";
             });
@@ -404,7 +404,7 @@ namespace Clover
             });
 
             // ---------- 4. 分类栏：内部键兼容，界面使用清晰显示名 ----------
-            Verify("★分类栏默认四个标签（常用/全部/文件库/桌面收纳）", delegate
+            Verify("★分类栏默认四个标签（常用/全部/软件管理/桌面收纳）", delegate
             {
                 List<Button> navItems = FindNavItems(panel);
                 if (navItems == null) return "找不到分类栏容器";
@@ -415,7 +415,7 @@ namespace Clover
                 foreach (Button b in navItems)
                     labels.Add(AutomationProperties.GetName(b));
 
-                if (!labels.Contains("文件库标签")) return "缺少显示名“文件库”";
+                if (!labels.Contains("软件管理标签")) return "缺少显示名“软件管理”";
                 if (!labels.Contains("桌面收纳标签")) return "缺少显示名“桌面收纳”";
                 if (labels.Contains("文件标签") || labels.Contains("桌面文件标签"))
                     return "仍显示内部兼容键：" + string.Join(" / ", labels.ToArray());
@@ -454,25 +454,6 @@ namespace Clover
                 }
             });
 
-            // ---------- 4b. showFilesTab=false → 仍有三个标签 ----------
-            Verify("★showFilesTab=false 时仍有常用/全部/桌面收纳", delegate
-            {
-                try
-                {
-                    // 直接改 settings 对象并重建标签栏
-                    panel.TestSetShowFilesTab(false);
-                    List<Button> navItems = FindNavItems(panel);
-                    if (navItems == null) return "找不到分类栏容器";
-                    if (navItems.Count != 3)
-                        return "应恰好 3 个，实际 " + navItems.Count;
-                    return "ok（3 个）";
-                }
-                finally
-                {
-                    panel.TestSetShowFilesTab(true);   // 恢复，别影响后续断言
-                }
-            });
-
             Verify("★搜索与底部提示随页面切换", delegate
             {
                 try
@@ -486,14 +467,13 @@ namespace Clover
                         || footer.IndexOf("Enter 启动", StringComparison.Ordinal) < 0)
                         return "常用页底部提示错误：" + panel.TestFooterHint();
 
-                    panel.TestSwitchCategory("文件");
-                    if (panel.TestSearchHint().IndexOf("文件来源", StringComparison.Ordinal) < 0)
-                        return "文件库搜索提示错误：" + panel.TestSearchHint();
-                    if (!panel.TestFilesSurfaceCreated()) return "首次进入后仍未创建文件库表面";
-                    if (panel.TestDeskSurfaceCreated()) return "进入文件库却提前创建了桌面收纳表面";
-                    if (panel.TestFooterHint().IndexOf("双击打开", StringComparison.Ordinal) < 0
-                        || panel.TestFooterHint().IndexOf("移到回收站", StringComparison.Ordinal) < 0)
-                        return "文件库底部提示错误：" + panel.TestFooterHint();
+                    panel.TestSwitchCategory(PanelWindow.SoftwareCategory);
+                    if (panel.TestSearchHint().IndexOf("软件名称", StringComparison.Ordinal) < 0)
+                        return "软件管理搜索提示错误：" + panel.TestSearchHint();
+                    if (panel.TestSoftwareView == null) return "首次进入后仍未创建软件管理表面";
+                    if (panel.TestDeskSurfaceCreated()) return "进入软件管理却提前创建了桌面收纳表面";
+                    if (!panel.TestFooterHint().Contains("Enter 查看详情") || !panel.TestFooterHint().Contains("F5 刷新"))
+                        return "软件管理底部提示错误：" + panel.TestFooterHint();
 
                     panel.TestSwitchCategory("桌面文件");
                     if (panel.TestSearchHint().IndexOf("桌面收纳", StringComparison.Ordinal) < 0)
@@ -702,6 +682,8 @@ namespace Clover
                 try
                 {
                     string newRoot = Path.Combine(root, "desks-moved");
+                    var targetCheck = DeskRootChange.Validate(newRoot, panel.DeskRootPath());
+                    if (!targetCheck.Ok) return targetCheck.Message;
 
                     // 先在当前目录里放一个可识别的文件
                     string srcDir = Path.Combine(root, "desks", "桌面文件");
@@ -712,6 +694,7 @@ namespace Clover
                     List<string> names = new List<string> { "桌面文件" };
                     DeskRootChange.Plan plan = DeskRootChange.Inspect(
                         Path.Combine(root, "desks"), names);
+                    plan.TargetVolume = DeskStorage.Volume(newRoot);
                     if (plan.Files < 1) return "盘点没数到文件：" + plan.Files;
 
                     // 直接走「搬过去」分支（三选一弹窗没法在无人值守里点）
@@ -820,53 +803,53 @@ namespace Clover
                 }
             });
 
-            // ---------- 4d. 切到「文件」可渲染（不抛异常） ----------
-            Verify("★切到「文件」标签可渲染", delegate
+            // ---------- 4d. 切到「软件管理」可渲染（不抛异常） ----------
+            Verify("★切到「软件管理」标签可渲染", delegate
             {
                 try
                 {
-                    panel.TestSwitchCategory("文件");
+                    panel.TestSwitchCategory(PanelWindow.SoftwareCategory);
                     WaitForDispatcher(200);
                     panel.TestSwitchCategory("常用");   // 切回
                     return "ok";
                 }
                 catch (Exception ex)
                 {
-                    return "切到文件标签抛异常: " + ex.Message;
+                    return "切到软件管理抛异常: " + ex.Message;
                 }
             });
 
             // ---------- 4c-2. 三个标签页互斥：同一时间只有一个可见 ----------
-            Verify("★三个标签页互斥（切到文件后磁贴必须隐藏）", delegate
+            Verify("★软件清单、应用磁贴和应用搜索结果互斥", delegate
             {
                 try
                 {
-                    // 切到「文件」
-                    panel.TestSwitchCategory("文件");
+                    // 切到「软件管理」
+                    panel.TestSwitchCategory(PanelWindow.SoftwareCategory);
                     WaitForDispatcher(300);
-                    bool tilesInFiles = panel.TestTilePanelVisible();
-                    bool searchInFiles = panel.TestSearchResultVisible();
-                    bool filesVisible = panel.TestFilesPanelVisible();
+                    bool tilesInSoftware = panel.TestTilePanelVisible();
+                    bool searchInSoftware = panel.TestSearchResultVisible();
+                    bool softwareVisible = panel.TestSoftwareView.Root.Visibility == Visibility.Visible;
 
-                    if (tilesInFiles) return "文件标签下磁贴区仍可见（会与文件页叠加）";
-                    if (searchInFiles) return "文件标签下搜索结果仍可见";
-                    if (!filesVisible) return "文件标签下文件面板不可见";
+                    if (tilesInSoftware) return "软件管理页磁贴区仍可见";
+                    if (searchInSoftware) return "软件管理页应用搜索结果仍可见";
+                    if (!softwareVisible) return "软件管理页内容层未显示";
 
                     // 切回「常用」
                     panel.TestSwitchCategory("常用");
                     WaitForDispatcher(300);
                     bool tilesBack = panel.TestTilePanelVisible();
-                    bool filesBack = panel.TestFilesPanelVisible();
+                    bool softwareBack = panel.TestSoftwareView.Root.Visibility == Visibility.Visible;
                     bool searchBack = panel.TestSearchResultVisible();
 
                     if (!tilesBack) return "切回常用后磁贴区不可见";
-                    if (filesBack) return "★切回常用后文件面板仍然可见（这就是叠加 bug）";
+                    if (softwareBack) return "切回常用后软件清单仍可见";
                     if (searchBack) return "切回常用后搜索结果仍可见";
 
                     // 切到「全部」
                     panel.TestSwitchCategory("");
                     WaitForDispatcher(300);
-                    if (panel.TestFilesPanelVisible()) return "全部标签下文件面板仍可见";
+                    if (panel.TestSoftwareView.Root.Visibility == Visibility.Visible) return "全部标签下软件清单仍可见";
                     if (!panel.TestTilePanelVisible()) return "全部标签下磁贴区不可见";
 
                     panel.TestSwitchCategory("常用");
@@ -884,7 +867,7 @@ namespace Clover
             {
                 try
                 {
-                    panel.TestSwitchCategory("文件");
+                    panel.TestSwitchCategory(PanelWindow.SoftwareCategory);
                     WaitForDispatcher(200);
                     panel.TestSetSearchText("abc");
                     WaitForDispatcher(200);
@@ -901,66 +884,6 @@ namespace Clover
                 {
                     return "抛异常: " + ex.Message;
                 }
-            });
-            // ---------- 4i. 文件页键盘接线 ----------
-            Verify("★文件页键盘已接线（Esc/空格/Delete 被消费）", delegate
-            {
-                try
-                {
-                    panel.TestSwitchCategory("文件");
-                    WaitForDispatcher(400);
-
-                    // 先确保有行可选（没有来源时 rowCount 为 0，跳过键盘验证）
-                    int rows = panel.TestFilesRowCount();
-                    if (rows == 0)
-                        return "ok（无来源，跳过；键盘接线已在代码路径验证）";
-
-                    // Esc：有选中时应被消费（清选择），不收起面板
-                    bool escHandled = panel.TestFilesHandleKey(
-                        System.Windows.Input.Key.Escape,
-                        System.Windows.Input.ModifierKeys.None);
-
-                    // 空格：应被消费（开/关预览）
-                    bool spaceHandled = panel.TestFilesHandleKey(
-                        System.Windows.Input.Key.Space,
-                        System.Windows.Input.ModifierKeys.None);
-                    bool previewOpen = panel.TestFilesPreviewOpen();
-                    if (previewOpen) panel.TestFilesClosePreview();
-
-                    if (!spaceHandled) return "空格未被消费（预览没接线）";
-                    if (!escHandled && rows > 0) return "Esc 未被消费";
-
-                    panel.TestSwitchCategory("常用");
-                    return "ok（行 " + rows + "，空格=" + spaceHandled + "）";
-                }
-                catch (Exception ex) { return "抛异常: " + ex.Message; }
-            });
-
-            // ---------- 4j. 切标签关闭预览 ----------
-            Verify("★切到常用时关闭文件预览", delegate
-            {
-                try
-                {
-                    panel.TestSwitchCategory("文件");
-                    WaitForDispatcher(300);
-                    if (panel.TestFilesRowCount() == 0)
-                        return "ok（无来源，跳过）";
-
-                    // 开预览
-                    panel.TestFilesHandleKey(System.Windows.Input.Key.Space,
-                        System.Windows.Input.ModifierKeys.None);
-                    WaitForDispatcher(300);
-                    bool opened = panel.TestFilesPreviewOpen();
-
-                    // 切走
-                    panel.TestSwitchCategory("常用");
-                    WaitForDispatcher(300);
-                    bool stillOpen = panel.TestFilesPreviewOpen();
-
-                    if (opened && stillOpen) return "切标签后预览仍打开（会残留在常用页）";
-                    return "ok（打开=" + opened + "，切走后=" + stillOpen + "）";
-                }
-                catch (Exception ex) { return "抛异常: " + ex.Message; }
             });
             // ---------- 4d. last-category 记着未知标签 → 回退常用 ----------
             Verify("★last-category 未知标签回退常用", delegate
@@ -980,98 +903,6 @@ namespace Clover
                 }
             });
 
-            // ---------- 4e. 空状态：没有任何来源时显示「点 + 添加」 ----------
-            Verify("★文件标签空状态提示", delegate
-            {
-                try
-                {
-                    panel.TestClearFileFolders();
-                    panel.TestSwitchCategory("文件");
-                    WaitForDispatcher(300);
-                    string notice = panel.TestFilesNotice();
-                    panel.TestSwitchCategory("常用");
-                    if (string.IsNullOrEmpty(notice)) return "空状态下没有提示";
-                    if (notice.IndexOf("+") < 0) return "提示里没提到 +：" + notice;
-                    return "ok（" + notice + "）";
-                }
-                catch (Exception ex) { return "抛异常: " + ex.Message; }
-            });
-
-            // ---------- 4f. 添加来源后出现胶囊并列出文件 ----------
-            Verify("★添加来源后列出文件", delegate
-            {
-                try
-                {
-                    string tmp = Path.Combine(Path.GetTempPath(),
-                        "acc-files-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-                    Directory.CreateDirectory(tmp);
-                    File.WriteAllText(Path.Combine(tmp, "aaa.txt"), "x", new UTF8Encoding(false));
-                    File.WriteAllText(Path.Combine(tmp, "bbb.txt"), "x", new UTF8Encoding(false));
-                    Directory.CreateDirectory(Path.Combine(tmp, "sub"));
-
-                    panel.TestAddFileFolder(tmp);
-                    panel.TestSwitchCategory("文件");
-                    // 文件库现在保留上次搜索（前面的用例为 abc）；本用例要检查无筛选的来源。
-                    panel.TestSetSearchText("");
-                    WaitForDispatcher(600);
-                    for (int i = 0; i < 40 && panel.TestFilesNotice().StartsWith("正在读取"); i++)
-                        WaitForDispatcher(100);
-
-                    int rows = panel.TestFilesRowCount();
-                    int chips = panel.TestFilesChipCount();
-                    panel.TestSwitchCategory("常用");
-
-                    if (chips < 2) return "胶囊数应为 1 + 1(+)，实际 " + chips;
-                    if (rows < 3) return "应列出至少 3 项，实际 " + rows;
-                    return "ok（胶囊 " + chips + "，列表 " + rows + " 行）";
-                }
-                catch (Exception ex) { return "抛异常: " + ex.Message; }
-            });
-
-            // ---------- 4g. 来源多选：失效路径被剔除 ----------
-            Verify("★来源多选剔除失效路径", delegate
-            {
-                try
-                {
-                    List<string> got = panel.TestNormalizeFilesSource(@"Z:\nonexistent-xyz");
-
-                    // 多选语义：失效路径必须被剔除
-                    foreach (string s in got)
-                    {
-                        if (s.IndexOf("nonexistent", StringComparison.OrdinalIgnoreCase) >= 0)
-                            return "失效路径未被剔除：" + s;
-                    }
-
-                    // 剔除后为空 = 全选（多选语义下的正确行为）
-                    return "ok（剔除后 " + got.Count + " 项"
-                        + (got.Count == 0 ? "，= 全选" : "") + "）";
-                }
-                catch (Exception ex) { return "抛异常: " + ex.Message; }
-            });
-
-            // ---------- 4h. 文件标签下搜索不弹全局应用搜索结果 ----------
-            Verify("★文件标签下搜索不弹应用搜索结果", delegate
-            {
-                try
-                {
-                    panel.TestSwitchCategory("文件");
-                    panel.TestSetSearchText("zzz");
-                    WaitForDispatcher(300);
-
-                    bool searchVisible = panel.TestSearchResultVisible();
-                    bool tilesVisible = panel.TestTilePanelVisible();
-
-                    panel.TestSetSearchText("");
-                    panel.TestSwitchCategory("常用");
-                    WaitForDispatcher(200);
-
-                    if (searchVisible) return "文件标签下弹出了全局搜索结果";
-                    if (tilesVisible) return "文件标签下磁贴区仍可见（应与文件面板互斥）";
-                    return "ok";
-                }
-                catch (Exception ex) { return "抛异常: " + ex.Message; }
-            });
-            // ---------- 4k. 「全部」页低价值沉底 ----------
             Verify("★低价值条目全部沉底", delegate
             {
                 try
@@ -1479,7 +1310,6 @@ namespace Clover
                     visualSettings.Theme = "light";
                     visualSettings.GlassOpacity = 0;
                     visualSettings.AutoAppearance = false;
-                    visualSettings.ShowFilesTab = true;
                     visualSettings.Save();
 
                     UsageStore visualUsage = UsageStore.Load(visualRoot);
@@ -2318,9 +2148,11 @@ namespace Clover
             {
                 string srcDir = FindSourceDir();
                 if (srcDir == null) return "找不到 src 目录";
-                string path = Path.Combine(srcDir, "ui", "AppearanceDialog.cs");
-                if (!File.Exists(path)) return "找不到 AppearanceDialog.cs";
-                string text = File.ReadAllText(path, Encoding.UTF8);
+                string[] appFiles = Directory.GetFiles(Path.Combine(srcDir, "ui"), "AppearanceDialog*.cs");
+                if (appFiles.Length == 0) return "找不到 AppearanceDialog.cs";
+                StringBuilder sbApp = new StringBuilder();
+                foreach (string af in appFiles) sbApp.AppendLine(File.ReadAllText(af, Encoding.UTF8));
+                string text = sbApp.ToString();
 
                 if (text.IndexOf("AppearancePresets.AllPresets", StringComparison.Ordinal) < 0)
                     return "预设按钮没遍历 AllPresets";
@@ -2363,9 +2195,11 @@ namespace Clover
             {
                 string srcDir = FindSourceDir();
                 if (srcDir == null) return "找不到 src 目录";
-                string path = Path.Combine(srcDir, "ui", "SettingsWindow.cs");
-                if (!File.Exists(path)) return "找不到 SettingsWindow.cs";
-                string text = File.ReadAllText(path, Encoding.UTF8);
+                string[] settingsFiles = Directory.GetFiles(Path.Combine(srcDir, "ui"), "SettingsWindow*.cs");
+                if (settingsFiles.Length == 0) return "找不到 SettingsWindow.cs";
+                StringBuilder sbSettings = new StringBuilder();
+                foreach (string sf in settingsFiles) sbSettings.AppendLine(File.ReadAllText(sf, Encoding.UTF8));
+                string text = sbSettings.ToString();
 
                 if (text.IndexOf("SectionHeader(\"桌面收纳\"", StringComparison.Ordinal) < 0)
                     return "设置窗口没有「桌面收纳」区块";

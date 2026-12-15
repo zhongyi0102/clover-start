@@ -9,7 +9,7 @@ using System.Windows.Media.Imaging;
 namespace Clover
 {
     /// <summary>
-    /// 图标缓存测试：快捷方式去箭头、普通 exe、透明图标、缓存失效、商店应用。
+    /// 图标缓存测试：快捷方式指定图标与去箭头、普通 exe、透明图标、缓存失效、商店应用。
     ///
     /// 需要 WPF（ImageSource），所以在 ui 层编译。
     /// </summary>
@@ -41,6 +41,7 @@ namespace Clover
 
                 TestBasicExeIcon();
                 TestLnkNoArrow(root);
+                TestLnkCustomIcon(root);
                 TestTransparentIcon();
                 TestCacheKeyChangesOnVersion(root);
                 TestMissingPath();
@@ -138,6 +139,57 @@ namespace Clover
             Console.WriteLine();
         }
 
+        static void TestLnkCustomIcon(string root)
+        {
+            string dir = Path.Combine(root, "proxy-icons");
+            Directory.CreateDirectory(dir);
+            string target = typeof(IconTest).Assembly.Location;
+            string link = Path.Combine(dir, "Proxy.lnk"), resource = Path.Combine(dir, "Brand, icon.ico");
+            WriteIcon(resource, Colors.Firebrick);
+            Check(TryCreateShortcut(link, target, "\"" + resource + "\",0"), "代理快捷方式夹具创建成功");
+            if (!File.Exists(link)) return;
+
+            var stamp = File.GetLastWriteTimeUtc(link);
+            Check(CenterColor(IconCache.Get(link)) == Colors.Firebrick, "快捷方式指定的图标优先于代理 EXE，路径中的逗号有效");
+
+            WriteIcon(resource, Colors.ForestGreen);
+            File.SetLastWriteTimeUtc(resource, DateTime.UtcNow.AddMinutes(5));
+            Check(File.GetLastWriteTimeUtc(link) == stamp && CenterColor(IconCache.Get(link)) == Colors.ForestGreen,
+                "快捷方式未改写时，指定图标文件更新也会使缓存失效");
+
+            File.Delete(resource);
+            var fallback = CenterColor(IconCache.Get(link));
+            Check(fallback.HasValue && fallback == CenterColor(IconCache.Get(target)), "指定图标不存在时回退到启动目标");
+            Console.WriteLine();
+        }
+
+        static void WriteIcon(string path, Color color)
+        {
+            const int size = 32, dibHeader = 40;
+            const int colorBytes = size * size * 4, maskBytes = size * 4;
+            using (var writer = new BinaryWriter(File.Create(path)))
+            {
+                writer.Write((ushort)0); writer.Write((ushort)1); writer.Write((ushort)1);
+                writer.Write((byte)size); writer.Write((byte)size); writer.Write((ushort)0);
+                writer.Write((ushort)1); writer.Write((ushort)32);
+                writer.Write(dibHeader + colorBytes + maskBytes); writer.Write(22);
+                writer.Write(dibHeader); writer.Write(size); writer.Write(size * 2);
+                writer.Write((ushort)1); writer.Write((ushort)32); writer.Write(new byte[24]);
+                for (int p = 0; p < size * size; p++)
+                { writer.Write(color.B); writer.Write(color.G); writer.Write(color.R); writer.Write(color.A); }
+                writer.Write(new byte[maskBytes]);
+            }
+        }
+
+        static Color? CenterColor(ImageSource image)
+        {
+            var bitmap = ToBgra(image);
+            if (bitmap == null || bitmap.PixelWidth == 0 || bitmap.PixelHeight == 0) return null;
+            byte[] pixel = new byte[4];
+            bitmap.CopyPixels(new System.Windows.Int32Rect(bitmap.PixelWidth / 2, bitmap.PixelHeight / 2, 1, 1), pixel, 4, 0);
+            return Color.FromArgb(pixel[3], pixel[2], pixel[1], pixel[0]);
+        }
+
         // ---------- 3. 透明图标不被破坏 ----------
         static void TestTransparentIcon()
         {
@@ -185,7 +237,7 @@ namespace Clover
         {
             Console.WriteLine("--- 4. 缓存键含版本号 ---");
 
-            // 缓存目录里生成的文件名应该以 v2- 开头
+            // 仅快捷方式换版；普通 EXE 保留现有缓存键。
             string cacheDir = Path.Combine(root, "config", "iconcache");
             if (!Directory.Exists(cacheDir))
             {
@@ -207,7 +259,7 @@ namespace Clover
                 if (Path.GetFileName(f).StartsWith("v2-", StringComparison.OrdinalIgnoreCase))
                 { hasVersion = true; break; }
             }
-            Check(hasVersion, "★缓存文件名带版本前缀 v2-（旧缓存自动失效）",
+            Check(hasVersion, "★普通 EXE 缓存保留 v2- 版本前缀",
                 files.Length + " 个文件");
 
             // 旧格式（不带版本前缀）的文件不应该被新代码读出来
@@ -485,7 +537,7 @@ namespace Clover
             catch { return null; }
         }
 
-        static bool TryCreateShortcut(string lnkPath, string targetPath)
+        static bool TryCreateShortcut(string lnkPath, string targetPath, string iconLocation = null)
         {
             try
             {
@@ -498,6 +550,8 @@ namespace Clover
                 Type scType = sc.GetType();
                 scType.InvokeMember("TargetPath",
                     System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { targetPath });
+                if (iconLocation != null)
+                    scType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { iconLocation });
                 scType.InvokeMember("Save",
                     System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
                 return File.Exists(lnkPath);

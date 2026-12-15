@@ -14,6 +14,7 @@ namespace Clover
         readonly Func<string, bool> recycleShortcut;
         readonly List<string> directories;
         readonly string automaticDesktop;
+        readonly bool systemDesktop;
         Timer timer;
         int busy;
         int checking;
@@ -36,16 +37,18 @@ namespace Clover
             this.destination = destination;
             this.knownApplication = knownApplication;
             this.recycleShortcut = recycleShortcut;
-            this.directories = directories ?? DeskCollector.DesktopDirs();
-            this.automaticDesktop = automaticDesktop ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            systemDesktop = directories == null;
+            this.directories = directories;
+            this.automaticDesktop = automaticDesktop;
         }
 
         public DeskCollector.ScanResult Preview(bool automatic = false)
         {
-            List<string> dirs = directories;
+            List<string> dirs = systemDesktop ? DeskCollector.DesktopDirs() : directories;
             if (automatic)
             {
-                dirs = directories.FindAll(d => string.Equals(d, automaticDesktop, StringComparison.OrdinalIgnoreCase));
+                string user = automaticDesktop ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolderOption.DoNotVerify);
+                dirs = dirs.FindAll(d => string.Equals(d, user, StringComparison.OrdinalIgnoreCase) && !DeskStorage.IsOneDrivePath(d));
             }
             DeskCollector.ScanResult scan = DeskCollector.Scan(dirs, true);
             lock (settings)
@@ -60,7 +63,7 @@ namespace Clover
             return scan;
         }
 
-        public Result Execute(List<string> paths, string dest, bool automatic = false)
+        public Result Execute(List<string> paths, string dest, bool automatic = false, Func<string> destinationProblem = null)
         {
             Result result = new Result();
             if (settings.DesktopOperationsSuspended || DeskMigrationJournal.IsPending(settings.BaseDirectory)) { Retain(result, "(本次操作)", "目录迁移中或待核对，当前只读"); return result; }
@@ -79,9 +82,17 @@ namespace Clover
                     { Retain(result, path, "处理已停止，保留原处"); continue; }
                     try
                     {
+                        if (destinationProblem != null)
+                        {
+                            string unavailable = destinationProblem();
+                            if (unavailable != null) { Retain(result, path, unavailable + "，保留原处"); continue; }
+                        }
                         if (!string.IsNullOrWhiteSpace(path) && !processed.Add(Path.GetFullPath(path))) continue;
                         if (!IsDesktopChild(path) || IsKept(settings, path) || DesktopContentRules.IsTemporary(path))
                         { Retain(result, path, "例外、临时项目或已不在桌面，保留原处"); continue; }
+                        string sourceIssue = DeskStorage.SourceIssue(File.GetAttributes(path));
+                        if (sourceIssue != null || (automatic && DeskStorage.IsOneDrivePath(path)))
+                        { Retain(result, path, sourceIssue ?? "同步桌面只允许手动处理，保留原处"); continue; }
                         DesktopContentKind kind = DesktopContentRules.Classify(path);
                         if (kind == DesktopContentKind.Application)
                         {
@@ -94,12 +105,12 @@ namespace Clover
                         else if (kind == DesktopContentKind.NonApplication)
                         {
                             DeskCollector.MoveResult moved;
-                            if (Directory.Exists(path)) moved = DeskCollector.Collect(new List<string> { path }, dest);
+                            if (Directory.Exists(path)) moved = DeskCollector.Collect(new List<string> { path }, dest, destinationProblem);
                             else
                             {
                                 // 移动全过程禁止写入；允许核对复制读取和本次移动删除源。
                                 using (FileStream stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
-                                    moved = DeskCollector.Collect(new List<string> { path }, dest);
+                                    moved = DeskCollector.Collect(new List<string> { path }, dest, destinationProblem);
                             }
                             result.Files.Moved.AddRange(moved.Moved);
                             result.Files.Partial.AddRange(moved.Partial);
@@ -123,7 +134,7 @@ namespace Clover
             try
             {
                 string parent = Path.GetDirectoryName(Path.GetFullPath(path));
-                return directories.Exists(d => string.Equals(Path.GetFullPath(d).TrimEnd('\\'), parent, StringComparison.OrdinalIgnoreCase));
+                return (systemDesktop ? DeskCollector.DesktopDirs() : directories).Exists(d => string.Equals(Path.GetFullPath(d).TrimEnd('\\'), parent, StringComparison.OrdinalIgnoreCase));
             }
             catch { return false; }
         }
@@ -173,7 +184,7 @@ namespace Clover
             }
         }
 
-        public DeskCollector.MoveResult PutBack(List<string> paths, string desktop)
+        public DeskCollector.MoveResult PutBack(List<string> paths, string desktop, Func<string> sourceProblem = null)
         {
             DeskCollector.MoveResult result = new DeskCollector.MoveResult();
             if (settings.DesktopOperationsSuspended || DeskMigrationJournal.IsPending(settings.BaseDirectory)) { result.Failed.Add("(本次操作)"); result.Reasons.Add("目录迁移中或待核对，当前只读"); return result; }
@@ -185,6 +196,8 @@ namespace Clover
             try
             {
                 scope = FileOperationLifetime.Enter("放回桌面 → " + desktop);
+                string volume = DeskStorage.Volume(desktop);
+                Func<string> guard = () => (sourceProblem == null ? null : sourceProblem()) ?? DeskStorage.Problem(desktop, volume);
                 HashSet<string> processed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string path in paths ?? new List<string>())
                 {
@@ -194,7 +207,8 @@ namespace Clover
                         if (FileOperationLifetime.CancellationRequested) throw new OperationCanceledException("处理已停止，保留原处");
                         if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("无效项目路径");
                         if (!processed.Add(Path.GetFullPath(path))) continue;
-                        if (!Directory.Exists(desktop)) throw new DirectoryNotFoundException("桌面目录不存在");
+                        string issue = guard();
+                        if (issue != null) throw new IOException(issue);
                         if (!File.Exists(path) && !Directory.Exists(path)) throw new FileNotFoundException("项目已不存在");
                         target = DeskCollector.MakeUniqueTarget(desktop, Path.GetFileName(path), Directory.Exists(path));
                         lock (settings)
@@ -202,7 +216,7 @@ namespace Clover
                             addedKeep = !IsKept(settings, target);
                             Keep(settings, target); // 文件发布前登记，避免自动收纳再次收走。
                         }
-                        VerifiedFileMove.Result moved = VerifiedFileMove.Move(path, target);
+                        VerifiedFileMove.Result moved = VerifiedFileMove.Move(path, target, guard);
                         if (moved.TargetPublished)
                         {
                             addedKeep = false;
@@ -254,14 +268,20 @@ namespace Clover
                 if (Value(record, "partial") == "True") throw new IOException("此记录为部分完成，请手动核对两处内容");
                 string identity = Value(record, "identity"), fingerprint = Value(record, "fingerprint");
                 if (string.IsNullOrEmpty(identity) || string.IsNullOrEmpty(fingerprint)) throw new IOException("旧记录缺少身份或内容凭证，请手动核对");
-                if (!Directory.Exists(Path.GetDirectoryName(from))) throw new IOException("原目录已不存在，未移动");
+                string directory = Path.GetDirectoryName(from);
+                var storage = new VirtualDesks(settings.BaseDirectory);
+                storage.Load();
+                string deskRoot = string.IsNullOrEmpty(storage.Root) ? VirtualDesks.DefaultRoot(settings.BaseDirectory) : storage.Root;
+                var guard = DeskStorage.Guard(directory, DeskStorage.Under(deskRoot, directory) ? storage.VolumeId : DeskStorage.Volume(directory));
+                string issue = guard();
+                if (issue != null) throw new IOException(issue);
                 if (File.Exists(from) || Directory.Exists(from)) throw new IOException("原位置已被占用，未覆盖，也未改名移动：" + from);
                 if (desktop) lock (settings)
                 {
                     addedKeep = !IsKept(settings, from);
                     Keep(settings, from);
                 }
-                result = VerifiedFileMove.MoveMatching(to, from, identity, fingerprint);
+                result = VerifiedFileMove.MoveMatching(to, from, identity, fingerprint, guard);
                 if (result.TargetPublished) addedKeep = false;
                 lock (settings)
                 {
@@ -324,7 +344,10 @@ namespace Clover
                     stable[candidate.Path] = stamp;
                 }
                 if (ready.Count == 0) return;
-                Result result = Execute(ready, destination(), true);
+                string target = destination();
+                if (string.IsNullOrEmpty(target)) return;
+                Result result = Execute(ready, target, true, () => string.Equals(destination(), target, StringComparison.OrdinalIgnoreCase)
+                    ? null : "收纳位置已变化或暂不可用");
                 if (!stopped && !FileOperationLifetime.Stopping && OnCompleted != null && (result.Files.AnyMoved || result.Recycled.Count > 0)) OnCompleted(result);
             }
             catch (Exception ex) { Log.Warn("自动保持桌面空：" + ex.Message); }

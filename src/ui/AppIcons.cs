@@ -16,7 +16,7 @@ namespace Clover
     static class AppIcons
     {
         static readonly object Gate = new object();
-        internal const int MemoryCacheCapacity = 96;
+        internal const int MemoryCacheCapacity = 128;
         static readonly BoundedLruCache<string, ImageSource> Cache =
             new BoundedLruCache<string, ImageSource>(MemoryCacheCapacity,
                 StringComparer.OrdinalIgnoreCase);

@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 
 namespace Clover
@@ -143,8 +144,11 @@ namespace Clover
                 string oldRoot = panel.DeskRootPath();
                 File.WriteAllText(Path.Combine(oldRoot, "桌面文件", "data.txt"), "content");
                 string newRoot = Path.Combine(root, "new");
+                var check = DeskRootChange.Validate(newRoot, oldRoot);
+                Check(check.Ok && Directory.Exists(newRoot), "更改目录预检准备并确认真实目标位置");
                 List<string> names = new List<string> { "桌面文件" };
                 DeskRootChange.Plan plan = DeskRootChange.Inspect(oldRoot, names);
+                plan.TargetVolume = DeskStorage.Volume(newRoot);
                 ApartmentState apartment = ApartmentState.Unknown;
                 DeskMigrationJournal.TestStage = stage => { if (stage == "prepared") { apartment = Thread.CurrentThread.GetApartmentState(); entered.Set(); if (!release.WaitOne(5000)) throw new IOException("barrier timeout"); } };
                 Task<string> task = panel.ApplyDeskRootChangeAsync(oldRoot, newRoot, names, plan, DeskRootDialog.Choice.Migrate);
@@ -160,6 +164,35 @@ namespace Clover
                     && !loaded.IsReadOnly && !Directory.Exists(Path.Combine(oldRoot, "桌面文件")), "后台收尾持久写根目录与完成阶段，无迟到UI依赖");
             }
             finally { release.Set(); DeskMigrationJournal.TestStage = delegate { }; if (panel.IsVisible) panel.Close(); entered.Dispose(); release.Dispose(); }
+        }
+
+        static void OfflineStorage(string root)
+        {
+            var storage = new VirtualDesks(root) { Root = VirtualDesks.DefaultRoot(root) };
+            string desk = PanelWindow.VirtualDesktopCategory;
+            storage.EnsureDesk(desk);
+            string path = storage.FolderOf(desk), offline = path + "-离线";
+            File.WriteAllText(Path.Combine(path, "记事.txt"), "keep");
+            storage.SetPos(desk, "记事.txt", 50, 60);
+            storage.SaveChecked(true);
+            Directory.Move(path, offline);
+            var panel = new PanelWindow(root, null, Settings.Load(root));
+            try
+            {
+                panel.TestSwitchCategory(desk); panel.Show(); Pump();
+                var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                var text = (TextBlock)typeof(PanelWindow).GetField("deskRecoveryPath", flags).GetValue(panel);
+                var retry = (Button)typeof(PanelWindow).GetField("deskRetry", flags).GetValue(panel);
+                Check(panel.DeskLocationUnavailable && retry.IsVisible && retry.IsEnabled && text.Text.Contains(path)
+                    && !Directory.Exists(path), "离线收纳页显示原路径和重新检查，不把缺目录显示成空目录");
+                Directory.Move(offline, path);
+                retry.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Pump();
+                storage.Load();
+                double x, y;
+                Check(!panel.DeskLocationUnavailable && !retry.IsVisible && storage.TryGetPos(desk, "记事.txt", out x, out y)
+                    && File.ReadAllText(Path.Combine(path, "记事.txt")) == "keep", "重新检查能回到实际文件，位置坐标未因离线丢失");
+            }
+            finally { panel.Close(); }
         }
         static void AsyncUndo(string root)
         {
@@ -213,7 +246,7 @@ namespace Clover
             Ui.ApplyTheme(Ui.ThemeMode.Light);
             try
             {
-                Action<string>[] cases = { Saves, Undo, Partial, ReadOnly, AsyncMigration, AsyncUndo, ShutdownUndo };
+                Action<string>[] cases = { Saves, Undo, Partial, ReadOnly, OfflineStorage, AsyncMigration, AsyncUndo, ShutdownUndo };
                 for (int i = 0; i < cases.Length; i++)
                 {
                     string directory = Path.Combine(root, i.ToString()); Directory.CreateDirectory(directory);

@@ -73,11 +73,12 @@ namespace Clover
             }
             appClassification.Apply(catalog.Apps, settings, hiddenApps);
             if (!refresh) return;
+            if (softwareView != null) softwareView.CatalogChanged();
             RefreshNavCountsInPlace();
             string query = searchBox == null ? "" : searchBox.Text.Trim();
-            if (query.Length > 0 && !IsDeskTab(current) && current != FilesCategory)
+            if (query.Length > 0 && !IsDeskTab(current) && current != SoftwareCategory)
             { searchResults.Search(query); renderedSig = ""; return; }
-            if (IsDeskTab(current) || current == FilesCategory) { renderedSig = ""; return; }
+            if (IsDeskTab(current) || current == SoftwareCategory) { renderedSig = ""; return; }
             if (!TryRefreshCurrentTilesInPlace()) RenderApps();
         }
 

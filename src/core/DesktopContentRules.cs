@@ -87,6 +87,41 @@ namespace Clover
             }
         }
 
+        /// <summary>
+        /// 若 .lnk 未设置起始目录（WorkingDirectory 为空），在移出原目录前补写其当前所在目录，
+        /// 避免相对路径脚本快捷方式移动后找不到同目录脚本。
+        /// </summary>
+        public static bool EnsureShortcutWorkingDirectory(string lnkPath)
+        {
+            object shell = null, shortcut = null;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(lnkPath)
+                    || !lnkPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
+                    || !File.Exists(lnkPath))
+                    return false;
+                string parent = Path.GetDirectoryName(lnkPath);
+                if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return false;
+
+                Type type = Type.GetTypeFromProgID("WScript.Shell");
+                if (type == null) return false;
+                shell = Activator.CreateInstance(type);
+                shortcut = type.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                string wd = Convert.ToString(shortcut.GetType().InvokeMember("WorkingDirectory", BindingFlags.GetProperty, null, shortcut, null));
+                if (!string.IsNullOrWhiteSpace(wd)) return false;
+
+                shortcut.GetType().InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { parent });
+                shortcut.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+                return true;
+            }
+            catch { return false; }
+            finally
+            {
+                if (shortcut != null && Marshal.IsComObject(shortcut)) Marshal.ReleaseComObject(shortcut);
+                if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
+            }
+        }
+
         // 只接受明确的文档/网页参数，不能把任意应用命令参数当成文档。
         public static bool HasDocumentArgument(string arguments)
         {

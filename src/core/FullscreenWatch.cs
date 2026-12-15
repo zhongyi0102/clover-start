@@ -42,13 +42,21 @@ namespace Clover
         /// </summary>
         public static bool IsFullscreen()
         {
+            Native.RECT ignored;
+            return TryGetFullscreenMonitor(out ignored);
+        }
+
+        internal static bool TryGetFullscreenMonitor(out Native.RECT monitor)
+        {
+            monitor = new Native.RECT();
+            bool systemFullscreen = false;
             try
             {
                 int state;
                 if (SHQueryUserNotificationState(out state) == 0)
                 {
                     // 2 = 忙碌(全屏应用), 3 = D3D 全屏, 4 = 演示模式
-                    if (state == 2 || state == 3 || state == 4) return true;
+                    systemFullscreen = state == 2 || state == 3 || state == 4;
                 }
             }
             catch { }
@@ -82,6 +90,12 @@ namespace Clover
                     mon = new Native.RECT { Left = 0, Top = 0, Right = sw0, Bottom = sh0 };
                 }
 
+                if (systemFullscreen)
+                {
+                    monitor = mon;
+                    return true;
+                }
+
                 int monW = mon.Right - mon.Left;
                 int monH = mon.Bottom - mon.Top;
                 if (monW <= 0 || monH <= 0) return false;
@@ -93,10 +107,19 @@ namespace Clover
                 int style = GetWindowLong32(h, -16);
                 if ((style & 0x00C00000) != 0) return false; // WS_CAPTION
 
+                monitor = mon;
                 return true;
             }
             catch { }
             return false;
+        }
+
+        internal static bool CoversOverlay(Native.RECT monitor, Native.RECT overlay)
+        {
+            if (overlay.Right <= overlay.Left || overlay.Bottom <= overlay.Top) return false;
+            long x = overlay.Left + ((long)overlay.Right - overlay.Left) / 2;
+            long y = overlay.Top + ((long)overlay.Bottom - overlay.Top) / 2;
+            return x >= monitor.Left && x < monitor.Right && y >= monitor.Top && y < monitor.Bottom;
         }
 
         /// <summary>取窗口所在显示器的完整矩形（含任务栏区域）。</summary>

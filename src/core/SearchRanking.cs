@@ -22,10 +22,8 @@ namespace Clover
         {
             List<SearchResult> merged = new List<SearchResult>();
             HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            AppendUnique(merged, paths, names, main);
-            AppendUnique(merged, paths, names, extra);
+            AppendUnique(merged, paths, main);
+            AppendUnique(merged, paths, extra);
             Sort(merged, query);
 
             if (cap >= 0 && merged.Count > cap)
@@ -33,21 +31,13 @@ namespace Clover
             return merged;
         }
 
-        static void AppendUnique(List<SearchResult> target, HashSet<string> paths,
-            HashSet<string> names, List<SearchResult> source)
+        static void AppendUnique(List<SearchResult> target, HashSet<string> paths, List<SearchResult> source)
         {
             if (source == null) return;
             foreach (SearchResult r in source)
             {
                 if (r == null || string.IsNullOrWhiteSpace(r.Path)) continue;
-                if (!paths.Add(r.Path)) continue;
-
-                // 名字键刻意只做 Trim + 忽略大小写。不能用 NameMatch.Normalize：
-                // 后者会把 Notepad++ 折成 notepad，误伤两个不同应用。
-                string name = (r.Name ?? "").Trim();
-                // 同名的界面与服务属于不同入口，不跨三类合并。
-                bool knownEntry = r.Source == "已安装" || r.Path.StartsWith("clover-entry:", StringComparison.Ordinal);
-                if (name.Length > 0 && !names.Add(r.RoleRank + "|" + name) && !knownEntry) continue;
+                if (!paths.Add(AppPaths.Normalize(r.Path))) continue;
                 target.Add(r);
             }
         }

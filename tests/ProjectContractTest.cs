@@ -131,7 +131,8 @@ namespace Clover
                 window.Close(); window = null;
                 TestSettingsLayout(sandbox);
 
-                string tiles = File.ReadAllText(Path.Combine(repository, "src", "ui", "PanelWindow.Tiles.cs"));
+                string tiles = string.Join("\n", Directory.GetFiles(Path.Combine(repository, "src", "ui"), "PanelWindow.Tiles*.cs")
+                    .Select(File.ReadAllText));
                 Check(tiles.Contains("Header = \"应用分类\"") && !tiles.Contains("Header = \"标记为低价值\"")
                     && !tiles.Contains("Header = \"取消低价值标记\""), "低价值修改只保留统一分类入口");
                 Check(File.Exists(Path.Combine(repository, "docs", "PRODUCT-RULES.md"))

@@ -316,16 +316,32 @@ namespace Clover
         }
         void ScanTasks(StartupManager.Inventory inventory)
         {
+            VisitTasks(task =>
+            {
+                StartupManager.Entry e = FromTask(task);
+                if (e != null) inventory.Entries.Add(e);
+            }, inventory.Warnings.Add);
+        }
+
+        // Software details also read tasks with non-startup triggers; they don't expose write access.
+        internal static void ReadTaskDefinitions(Action<string, bool, string> visit, Action<string> warning)
+        {
+            VisitTasks(task => visit(Convert.ToString(Get(task, "Path")), Convert.ToBoolean(Get(task, "Enabled")),
+                Convert.ToString(Get(task, "Xml"))), warning);
+        }
+
+        static void VisitTasks(Action<object> visit, Action<string> warning)
+        {
             object service = null, root = null;
             try
             {
                 service = ConnectTasks(); root = Call(service, "GetFolder", "\\");
-                int budget = 10000; WalkTasks(root, inventory, ref budget);
-                if (budget <= 0) inventory.Warnings.Add("计划任务扫描达到 10000 项／文件夹上限，结果不完整。");
+                int budget = 10000; WalkTasks(root, visit, warning, ref budget);
+                if (budget <= 0) warning("计划任务扫描达到 10000 项／文件夹上限，结果不完整。");
             }
             finally { Release(root); Release(service); }
         }
-        void WalkTasks(object folder, StartupManager.Inventory inventory, ref int budget)
+        static void WalkTasks(object folder, Action<object> visit, Action<string> warning, ref int budget)
         {
             if (--budget <= 0) return;
             object tasks = null, folders = null;
@@ -339,10 +355,9 @@ namespace Clover
                     try
                     {
                         task = tasks.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, tasks, new object[] { i });
-                        StartupManager.Entry e = FromTask(task);
-                        if (e != null) inventory.Entries.Add(e);
+                        visit(task);
                     }
-                    catch (Exception ex) { inventory.Warnings.Add("部分计划任务未读取：" + ex.GetBaseException().Message); }
+                    catch (Exception ex) { warning("部分计划任务未读取：" + ex.GetBaseException().Message); }
                     finally { Release(task); }
                 }
                 folders = Call(folder, "GetFolders", 0);
@@ -353,9 +368,9 @@ namespace Clover
                     try
                     {
                         child = folders.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, folders, new object[] { i });
-                        WalkTasks(child, inventory, ref budget);
+                        WalkTasks(child, visit, warning, ref budget);
                     }
-                    catch (Exception ex) { inventory.Warnings.Add("任务文件夹未完整读取：" + ex.GetBaseException().Message); }
+                    catch (Exception ex) { warning("任务文件夹未完整读取：" + ex.GetBaseException().Message); }
                     finally { Release(child); }
                 }
             }

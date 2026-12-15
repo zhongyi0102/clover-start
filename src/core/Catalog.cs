@@ -45,9 +45,16 @@ namespace Clover
         public string Path;
         // Stable panel identity is separate from the actual executable/arguments.
         public string LaunchExecutable, LaunchArguments, LaunchDirectory, EntryPurpose, EntryOwner, EntryFingerprint, EntryRevision, EntryIcon;
+        [ScriptIgnore] public string InstallationTarget;
+        [ScriptIgnore] public string ScannedLaunchTarget;
         [ScriptIgnore] public List<string> AliasPaths = new List<string>();
+        [ScriptIgnore] public List<string> AliasNames = new List<string>();
+        [ScriptIgnore] public List<MergedAppSource> MergedSources = new List<MergedAppSource>();
         [ScriptIgnore] public string DisplayQualifier = "", ReviewNotice = "";
         [ScriptIgnore] public bool HasCompanionCandidate, PanelSuppressed;
+        [ScriptIgnore] public List<AppEntryVariant> EntryVariants = new List<AppEntryVariant>();
+        [ScriptIgnore] public string DefaultEntryPath = "", DefaultEntryLabel = "";
+        [ScriptIgnore] public bool NeedsEntryChoice, GroupedIntoParent;
         public string Category;
         public int Usage;
         public long LastUsed;
@@ -177,6 +184,7 @@ namespace Clover
             // 每份独立读，某份坏了只丢那一份（用户要求 C4：不能影响启动）。
             ReadInto(c, Path.Combine(cfg, "apps.json"));
             ReadInto(c, Path.Combine(cfg, "manual-apps.json"));
+            HiddenApps hidden = HiddenApps.Load(baseDir);
 
             // ---- 合并三源 + 去重 ----
             //
@@ -192,8 +200,9 @@ namespace Clover
                 {
                     AppDedup.Stats ds = new AppDedup.Stats();
                     Dictionary<RegistryScanner.Entry, string> conflictReasons = new Dictionary<RegistryScanner.Entry, string>();
-                    List<RegistryScanner.Entry> conflicts = LaunchEntries.ConflictedRegistrations(c.Apps, reg, baseDir, conflictReasons);
-                    List<AppItem> merged = AppDedup.Merge(c.Apps, reg, store, ds);
+                    var registeredTargets = AppDedup.RegistrationTargets(reg);
+                    List<RegistryScanner.Entry> conflicts = LaunchEntries.ConflictedRegistrations(c.Apps, reg, baseDir, conflictReasons, registeredTargets);
+                    List<AppItem> merged = AppDedup.Merge(c.Apps, reg, store, ds, registeredTargets, hidden.IsHidden);
                     foreach (RegistryScanner.Entry conflict in conflicts)
                     {
                         // Defense in depth: a pending inventory record must still be
@@ -202,9 +211,18 @@ namespace Clover
                         string reason;
                         if (!conflictReasons.TryGetValue(conflict, out reason)) reason = "设置需核对";
                         foreach (AppItem original in merged)
-                            if (AppDedup.MatchesRegistration(original, conflict))
+                        {
+                            string match = AppDedup.RegistrationReason(original, conflict, registeredTargets);
+                            if (match != null)
+                            {
+                                AppDedup.NoteInstallationTarget(original, conflict);
+                                AppDedup.MergeInto(original, conflict, ds, match);
+                                AppDedup.RecordMerge(original, conflict.LaunchPath, conflict.DisplayName, AppPaths.SourceRegistry,
+                                    match + "；原有设置保留，" + reason, inheritState: false);
                                 original.ReviewNotice = reason + "\n正式入口：" + original.Path + "\n安装登记：" + conflict.LaunchPath
                                     + "\n保持正式入口现有设置；登记未另建磁贴，未改写两边配置。";
+                            }
+                        }
                     }
                     c.Apps = merged;
                     Log.Info(ds.Report());
@@ -234,12 +252,14 @@ namespace Clover
             // 标记被隐藏的条目（不删除——「隐藏的项目」视图要能看到它们）
             try
             {
-                HiddenApps h = HiddenApps.Load(baseDir);
                 foreach (AppItem a in c.Apps)
                 {
-                    if (h.IsHidden(a.Path) || a.AliasPaths.Exists(h.IsHidden)) a.Hidden = true;
+                    if (hidden.IsHidden(a.Path) || a.AliasPaths.Exists(hidden.IsHidden)) a.Hidden = true;
                 }
             }
+            catch { }
+
+            try { AppEntryGroups.Apply(c.Apps, baseDir); }
             catch { }
 
             foreach (AppItem a in c.Apps) EnsureOrder(c, a.Category);
@@ -287,6 +307,7 @@ namespace Clover
                     e.InstallLocation = GetStr(m, "installLocation");
 
                     if (string.IsNullOrEmpty(e.DisplayName)) continue;
+                    if (e.Launchable && !LaunchEntries.IsLaunchableRegistration(e)) e.Launchable = false;
                     list.Add(e);
                 }
             }
@@ -326,6 +347,10 @@ namespace Clover
                     e.DisplayName = GetStr(m, "name");
                     e.Aumid = GetStr(m, "aumid");
                     e.LaunchPath = GetStr(m, "launchPath");
+                    e.TargetPath = GetStr(m, "targetPath");
+                    e.Arguments = GetStr(m, "arguments");
+                    e.WorkingDirectory = GetStr(m, "workingDirectory");
+                    e.HasActionEvidence = m.ContainsKey("targetPath") && !string.IsNullOrWhiteSpace(e.TargetPath);
 
                     if (string.IsNullOrEmpty(e.DisplayName)) continue;
                     if (string.IsNullOrEmpty(e.Aumid)) continue;
@@ -395,11 +420,11 @@ namespace Clover
                         a.Launchable = GetBool(m, "launchable", true);
 
                         // 老配置没有 source 字段：按路径形态推断
-                        if (string.IsNullOrEmpty(a.Source))
+                        if (AppPaths.InStartupFolder(a.Path)) a.Source = AppPaths.SourceStartupFolder;
+                        else if (string.IsNullOrEmpty(a.Source))
                         {
-                            a.Source = AppPaths.IsShellPath(a.Path)
-                                ? AppPaths.SourceStore
-                                : AppPaths.SourceStartMenu;
+                            a.Source = AppPaths.IsShellPath(a.Path) ? AppPaths.SourceStore
+                                : GetStr(m, "folder") == PortableScanner.FolderMarker ? AppPaths.SourcePortable : AppPaths.SourceStartMenu;
                         }
 
                         // 商店应用是 shell:AppsFolder\... 这种非文件路径，
@@ -725,7 +750,7 @@ namespace Clover
             List<AppItem> list = new List<AppItem>();
             foreach (AppItem a in Apps)
             {
-                if (a.Hidden) list.Add(a);
+                if (a.Hidden && !a.GroupedIntoParent) list.Add(a);
             }
             list.Sort(CompareApps);
             return list;

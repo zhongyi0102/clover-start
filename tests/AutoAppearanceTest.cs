@@ -271,7 +271,10 @@ namespace Clover
             Check(!ui.Contains("settings.Save(") && !ui.Contains("settings.Theme ="), "automatic runtime does not overwrite persisted settings");
             Check(ui.Contains("TimeSpan.FromSeconds(3)") && ui.Contains("appearanceTimer.Stop()"), "sampling throttled and disposed");
             Check(!ui.Contains("Reload(") && !ui.Contains("RenderTiles("), "appearance does not reload lists");
-            string dialog = File.ReadAllText(Path.Combine(root, "src", "ui", "AppearanceDialog.cs"));
+            System.Text.StringBuilder dlgSb = new System.Text.StringBuilder();
+            foreach (string df in Directory.GetFiles(Path.Combine(root, "src", "ui"), "AppearanceDialog*.cs"))
+                dlgSb.AppendLine(File.ReadAllText(df));
+            string dialog = dlgSb.ToString();
             Check(dialog.Contains("Content = \"自动适配壁纸\"") && dialog.Contains("manualSettings.Click"), "explicit automatic/manual mode action");
             Check(!dialog.Contains("chip.MouseLeftButtonUp") && !dialog.Contains("b.MouseLeftButtonUp") && dialog.Contains("MakeAppearanceButtonTemplate"),
                 "all appearance actions use native buttons rather than mouse-up-only borders");

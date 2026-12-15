@@ -184,8 +184,8 @@ namespace Clover
                 SaveScreenshot(panel, "application-footer-dark.png");
                 Ui.ApplyTheme(Ui.ThemeMode.Light);
                 panelCatalog.Apps.Remove(hiddenFixture); panelCatalog.Apps.Remove(lowFixture);
-                panel.TestSwitchCategory(PanelWindow.FilesCategory); Pump();
-                Check(rescan.Visibility == Visibility.Collapsed, "文件库不显示应用扫描按钮");
+                panel.TestSwitchCategory(PanelWindow.SoftwareCategory); Pump();
+                Check(rescan.Visibility == Visibility.Collapsed, "软件管理不显示应用扫描按钮");
                 panel.TestSwitchCategory(PanelWindow.VirtualDesktopCategory); Pump();
                 Check(rescan.Visibility == Visibility.Collapsed, "桌面收纳不显示应用扫描按钮");
                 WrapPanel toolbar = Get<WrapPanel>(panel, "deskToolRow");
@@ -195,7 +195,7 @@ namespace Clover
                 DesktopView panelDeskView = Get<DesktopView>(panel, "deskView");
                 panelDeskView.Load(PanelWindow.VirtualDesktopCategory);
                 Check(footerCount.Text == "1 个文件" && footerCount.ToolTip == null,
-                    "文件库切到桌面收纳后显示当前内容数量，清理旧状态和悬停说明");
+                    "软件管理切到桌面收纳后显示当前内容数量，清理旧状态和悬停说明");
                 panelDeskView.ApplyFilter("不存在的内容");
                 Check(footerCount.Text == "找到 0 / 1 项", "桌面收纳筛选同步当前页统计");
                 panelDeskView.ApplyFilter("");
