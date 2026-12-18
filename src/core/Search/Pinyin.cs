@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
 using System.Text;
 
 namespace Clover
@@ -16,41 +18,75 @@ namespace Clover
     /// </summary>
     static class Pinyin
     {
-        /// <summary>码位 -> 音节下标，懒加载一次。</summary>
+        /// <summary>嵌入资源名：二进制拼音表（res\pinyin.bin）。</summary>
+        const string ResourceName = "CloverStart.pinyin.bin";
+
+        /// <summary>码位 -> 音节下标，首次搜索时按需懒加载一次。</summary>
         static Dictionary<int, int> codeIndex;
+        static string[] syllables;
         static readonly object gate = new object();
 
         /// <summary>应用名 -> (完整拼音, 首字母串) 缓存。</summary>
         static readonly Dictionary<string, string[]> nameCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
 
-        static Dictionary<int, int> Index
+        static void EnsureLoaded()
         {
-            get
+            if (codeIndex != null && syllables != null) return;
+            lock (gate)
             {
-                if (codeIndex != null) return codeIndex;
-                lock (gate)
+                if (codeIndex != null && syllables != null) return;
+                try
                 {
-                    if (codeIndex != null) return codeIndex;
-                    Dictionary<int, int> map = new Dictionary<int, int>(PinyinData.CodeDelta.Length);
-                    int code = 0;
-                    for (int i = 0; i < PinyinData.CodeDelta.Length; i++)
+                    using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourceName))
                     {
-                        code += PinyinData.CodeDelta[i];
-                        map[code] = PinyinData.PinyinIndex[i];
+                        if (s != null)
+                        {
+                            using (BinaryReader br = new BinaryReader(s, Encoding.ASCII))
+                            {
+                                byte[] magic = br.ReadBytes(4);
+                                if (magic.Length == 4 && magic[0] == 'C' && magic[1] == 'L' && magic[2] == 'P' && magic[3] == 'Y')
+                                {
+                                    ushort version = br.ReadUInt16();
+                                    if (version == 1)
+                                    {
+                                        int sylCount = br.ReadUInt16();
+                                        string[] syls = new string[sylCount];
+                                        for (int i = 0; i < sylCount; i++)
+                                        {
+                                            int len = br.ReadByte();
+                                            syls[i] = Encoding.ASCII.GetString(br.ReadBytes(len));
+                                        }
+                                        int entryCount = br.ReadInt32();
+                                        Dictionary<int, int> map = new Dictionary<int, int>(entryCount);
+                                        int code = 0;
+                                        for (int i = 0; i < entryCount; i++)
+                                        {
+                                            code += br.ReadUInt16();
+                                            map[code] = br.ReadUInt16();
+                                        }
+                                        syllables = syls;
+                                        codeIndex = map;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    codeIndex = map;
-                    return codeIndex;
                 }
+                catch { }
+                syllables = new string[0];
+                codeIndex = new Dictionary<int, int>(0);
             }
         }
 
         /// <summary>取单个汉字的无调拼音；非汉字或查不到时返回 null。</summary>
         public static string Of(char c)
         {
+            EnsureLoaded();
             int idx;
-            if (!Index.TryGetValue(c, out idx)) return null;
-            if (idx < 0 || idx >= PinyinData.Syllables.Length) return null;
-            return PinyinData.Syllables[idx];
+            if (!codeIndex.TryGetValue(c, out idx)) return null;
+            if (idx < 0 || idx >= syllables.Length) return null;
+            return syllables[idx];
         }
 
         /// <summary>取 [完整拼音, 首字母串]，结果按名字缓存。</summary>

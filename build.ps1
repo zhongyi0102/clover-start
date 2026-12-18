@@ -81,8 +81,8 @@ $allRefs = Resolve-Refs $allRefNames
 . (Join-Path $root 'tools\ui-dependencies.ps1')
 $allRefs += $uiDependencyRefs
 
-$coreSources = @(Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })
-$uiSources = @(Get-ChildItem $uiDir -Filter *.cs | ForEach-Object { $_.FullName })
+$coreSources = @(Get-ChildItem $coreDir -Recurse -File -Filter *.cs | ForEach-Object { $_.FullName })
+$uiSources = @(Get-ChildItem $uiDir -Recurse -File -Filter *.cs | ForEach-Object { $_.FullName })
 if ($coreSources.Count -eq 0) { throw "src\core has no .cs files" }
 if ($uiSources.Count -eq 0) { throw "src\ui has no .cs files" }
 
@@ -116,7 +116,9 @@ if (-not (Test-Path -LiteralPath $ico)) { & (Join-Path $root 'tools\make-brand-i
 # 把界面图标嵌进程序集，这样单文件 exe 场景下没有外部 res\ 也能显示四叶草。
 # 资源名固定为 CloverStart.clover.png（命名空间 + 文件名）。
 $png = Join-Path $root 'res\clover.png'
-$resourceArgs = @()
+$pinyinBin = Join-Path $root 'res\pinyin.bin'
+if (-not (Test-Path -LiteralPath $pinyinBin)) { throw "missing pinyin table: $pinyinBin (run tools\make-pinyin.ps1)" }
+$resourceArgs = @('/resource:' + $pinyinBin + ',CloverStart.pinyin.bin')
 $resourceArgs += $uiDependencyResources
 $brandPng = Join-Path $root 'res\brand.png'
 if (Test-Path -LiteralPath $brandPng) { $resourceArgs += ('/resource:' + $brandPng + ',CloverStart.brand.png') }
