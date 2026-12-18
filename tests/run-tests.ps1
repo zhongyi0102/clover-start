@@ -63,6 +63,13 @@ foreach ($n in @('WindowsBase', 'PresentationCore', 'PresentationFramework',
 $script:failed = 0
 . (Join-Path $root 'tools\ui-dependencies.ps1')
 $wpfRefs += $uiDependencyRefs
+$script:pinyinBin = Join-Path $root 'res\pinyin.bin'
+if (-not (Test-Path -LiteralPath $script:pinyinBin)) { throw "missing pinyin table: $($script:pinyinBin)" }
+$script:pinyinResourceArg = '/resource:' + $script:pinyinBin + ',CloverStart.pinyin.bin'
+$script:coreFileIndex = @{}
+foreach ($cf in (Get-ChildItem $coreDir -Recurse -File -Filter *.cs)) {
+    $script:coreFileIndex[$cf.Name] = $cf.FullName
+}
 $script:executed = 0
 $script:startedAt = Get-Date
 $script:results = @()
@@ -114,7 +121,31 @@ function Invoke-Suite($name, $refs, $sources, $module = $null) {
     $script:executed++
     $exe = Join-Path $outDir ($name + '.exe')
     $moduleArg = @()
-    if ($module) { $moduleArg += ('/addmodule:' + $module); $moduleArg += $uiDependencyResources }
+    if ($module) { $moduleArg += ('/addmodule:' + $module); $moduleArg += $uiDependencyResources; $moduleArg += $script:pinyinResourceArg }
+    else {
+        $resolvedSources = @()
+        foreach ($srcPath in $sources) {
+            $actual = $srcPath
+            if (-not (Test-Path -LiteralPath $actual)) {
+                $fn = [System.IO.Path]::GetFileName($srcPath)
+                if ($script:coreFileIndex.ContainsKey($fn)) { $actual = $script:coreFileIndex[$fn] }
+            }
+            $resolvedSources += $actual
+            if (Test-Path -LiteralPath $actual) {
+                $stem = [System.IO.Path]::GetFileNameWithoutExtension($actual)
+                $parentDir = [System.IO.Path]::GetDirectoryName($actual)
+                if ($stem -notlike '*.*' -and $parentDir) {
+                    foreach ($pf in (Get-ChildItem -LiteralPath $parentDir -File -Filter ($stem + '.*.cs'))) {
+                        $resolvedSources += $pf.FullName
+                    }
+                }
+            }
+        }
+        $sources = $resolvedSources | Select-Object -Unique
+        if (@($sources | Where-Object { [System.IO.Path]::GetFileName($_) -eq 'Pinyin.cs' }).Count -gt 0) {
+            $moduleArg += $script:pinyinResourceArg
+        }
+    }
     & $csc /nologo /target:exe /codepage:65001 ('/out:' + $exe) $refs $moduleArg $sources 2>&1 |
         Where-Object { $_ -notmatch 'warning CS' }
     if ($LASTEXITCODE -ne 0) {
@@ -178,7 +209,6 @@ $catalogDeps = @(
     (Join-Path $coreDir 'NativeScanner.cs'),
     (Join-Path $coreDir 'Log.cs'),
     (Join-Path $coreDir 'Pinyin.cs'),
-    (Join-Path $coreDir 'PinyinData.cs'),
     (Join-Path $coreDir 'CategoryOverrides.cs'),
     (Join-Path $coreDir 'CategoryRules.cs'),
     (Join-Path $coreDir 'HiddenApps.cs'), (Join-Path $coreDir 'HideReason.cs'),
@@ -199,7 +229,6 @@ $dedupDeps = @(
     (Join-Path $coreDir 'JsonIO.cs'),
     (Join-Path $coreDir 'UsageStore.cs'),
     (Join-Path $coreDir 'Pinyin.cs'),
-    (Join-Path $coreDir 'PinyinData.cs'),
     (Join-Path $coreDir 'AppPaths.cs'),
     (Join-Path $coreDir 'AppDedup.cs'),
     (Join-Path $coreDir 'ShortcutResolver.cs'),
@@ -255,7 +284,9 @@ Invoke-Suite 'LaunchThrottleTest' $baseRefs `
     (@((Join-Path $coreDir 'LaunchThrottle.cs'), (Join-Path $testDir 'LaunchThrottleTest.cs')))
 
 Invoke-Suite 'PinyinTest' $baseRefs `
-    @((Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'PinyinData.cs'), (Join-Path $testDir 'PinyinTest.cs'))
+    @((Join-Path $coreDir 'Pinyin.cs'), (Join-Path $testDir 'PinyinTest.cs'))
+Invoke-Suite 'TileMenuSpecTest' ($baseRefs + $webRef) `
+    (@($catalogDeps) + @((Join-Path $coreDir 'TileMenuSpec.cs'), (Join-Path $coreDir 'PanelAppSorter.cs'), (Join-Path $coreDir 'TileDragPlanner.cs'), (Join-Path $testDir 'TileMenuSpecTest.cs')))
 
 Invoke-Suite 'SettingsTest' ($baseRefs + $webRef) `
     @((Join-Path $coreDir 'Settings.cs'), (Join-Path $coreDir 'AppearancePresets.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'SettingsTest.cs'))
@@ -278,7 +309,7 @@ Invoke-Suite 'StartupDuplicatesTest' ($baseRefs + $webRef) `
 Invoke-Suite 'NavTabsTest' $baseRefs `
     (@((Join-Path $coreDir 'NavTabs.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'NavTabsTest.cs')))
 Invoke-Suite 'PinnedFilesStoreTest' ($baseRefs + $webRef) `
-    (@((Join-Path $coreDir 'PinnedFilesStore.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'PinyinData.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'PinnedFilesStoreTest.cs')))
+    (@((Join-Path $coreDir 'PinnedFilesStore.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'PinnedFilesStoreTest.cs')))
 Invoke-Suite 'SafeCallTest' $baseRefs `
     (@((Join-Path $coreDir 'SafeCall.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'SafeCallTest.cs')))
 Invoke-Suite 'VisibleLoadTimerTest' $baseRefs `
@@ -364,17 +395,17 @@ Invoke-Suite 'AppClassificationTest' ($baseRefs + $webRef) `
 Invoke-Suite 'FileOpsTest' $baseRefs `
     (@((Join-Path $coreDir 'FileOps.cs'), (Join-Path $coreDir 'Elevation.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $testDir 'FileOpsTest.cs')))
 Invoke-Suite 'SoftwareInventoryTest' ($baseRefs + $webRef) `
-    (@((Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })) + (Join-Path $testDir 'SoftwareInventoryTest.cs'))
+    (@((Get-ChildItem $coreDir -Recurse -File -Filter *.cs | ForEach-Object { $_.FullName })) + (Join-Path $testDir 'SoftwareInventoryTest.cs'))
 Invoke-Suite 'DesktopContinuityTest' ($baseRefs + $webRef) `
-    (@((Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })) + (Join-Path $testDir 'DesktopContinuityTest.cs'))
+    (@((Get-ChildItem $coreDir -Recurse -File -Filter *.cs | ForEach-Object { $_.FullName })) + (Join-Path $testDir 'DesktopContinuityTest.cs'))
 # 虚拟化面板的几何/滚动计算（用到 ItemsControl，需要 WPF 引用）
 
 # ---------------- 集成测试 ----------------
 # 链接 core + ui 下除 Program.cs 外的全部源码（Program.cs 有 Main，会冲突）
 $allSrc = @(
-    (Get-ChildItem $coreDir -Filter *.cs | ForEach-Object { $_.FullName })
+    (Get-ChildItem $coreDir -Recurse -File -Filter *.cs | ForEach-Object { $_.FullName })
 ) + @(
-    (Get-ChildItem $uiSrcDir -Filter *.cs |
+    (Get-ChildItem $uiSrcDir -Recurse -File -Filter *.cs |
         Where-Object { $_.Name -ne 'Program.cs' } |
         ForEach-Object { $_.FullName })
 )
@@ -396,7 +427,7 @@ if ($Stress) {
     Write-Host '===== ResourceStressTest =====' -ForegroundColor Magenta
     $stressExe = Join-Path $outDir 'ResourceStressTest.exe'
     & $csc /nologo /target:exe /codepage:65001 ('/out:' + $stressExe) $wpfRefs `
-        $uiDependencyResources ('/addmodule:' + $uiModule) (Join-Path $testDir 'ResourceStressTest.cs') 2>&1 |
+        $uiDependencyResources $script:pinyinResourceArg ('/addmodule:' + $uiModule) (Join-Path $testDir 'ResourceStressTest.cs') 2>&1 |
         Where-Object { $_ -notmatch 'warning CS' }
     if ($LASTEXITCODE -ne 0) { throw '编译失败: ResourceStressTest' }
     $stressReport = Join-Path $outDir 'resource-stress.json'
@@ -461,13 +492,13 @@ Invoke-Suite 'ContrastTest' $baseRefs `
     @((Join-Path $testDir 'IconTest.cs')) $uiModule
 # 系统级搜索：Instant 行为回归 + 确认磁盘搜索逻辑已彻底移除
 Invoke-Suite 'SearchTest' $baseRefs `
-    (@((Join-Path $coreDir 'SystemSearch.cs'), (Join-Path $coreDir 'SearchRanking.cs'), (Join-Path $coreDir 'NameMatch.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'PinyinData.cs'), (Join-Path $coreDir 'AppPaths.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'SearchTest.cs')))
+    (@((Join-Path $coreDir 'SystemSearch.cs'), (Join-Path $coreDir 'SearchRanking.cs'), (Join-Path $coreDir 'NameMatch.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'AppPaths.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'SearchTest.cs')))
 Invoke-Suite 'FullscreenTest' $wpfRefs `
     @((Join-Path $testDir 'FullscreenTest.cs')) $uiModule
 
 # 搜索合并：主（MatchCatalog）+ 补充（Instant）的去重/排序/上限
 Invoke-Suite 'SearchMergeTest' $baseRefs `
-    (@((Join-Path $coreDir 'SystemSearch.cs'), (Join-Path $coreDir 'SearchRanking.cs'), (Join-Path $coreDir 'AppPaths.cs'), (Join-Path $coreDir 'NameMatch.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'PinyinData.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $coreDir 'Catalog.cs'), (Join-Path $coreDir 'Settings.cs'), (Join-Path $coreDir 'AppearancePresets.cs'), (Join-Path $coreDir 'Migration.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'AppDedup.cs'), (Join-Path $coreDir 'ShortcutResolver.cs'), (Join-Path $coreDir 'RegistryScanner.cs'), (Join-Path $coreDir 'StoreAppScanner.cs'), (Join-Path $coreDir 'PortableScanner.cs'), (Join-Path $coreDir 'NativeScanner.cs'), (Join-Path $coreDir 'CategoryRules.cs'), (Join-Path $coreDir 'CategoryOverrides.cs'), (Join-Path $coreDir 'HiddenApps.cs'), (Join-Path $coreDir 'HideReason.cs'), (Join-Path $coreDir 'UsageStore.cs'), (Join-Path $testDir 'SearchMergeTest.cs')))
+    (@((Join-Path $coreDir 'SystemSearch.cs'), (Join-Path $coreDir 'SearchRanking.cs'), (Join-Path $coreDir 'AppPaths.cs'), (Join-Path $coreDir 'NameMatch.cs'), (Join-Path $coreDir 'Pinyin.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $coreDir 'Catalog.cs'), (Join-Path $coreDir 'Settings.cs'), (Join-Path $coreDir 'AppearancePresets.cs'), (Join-Path $coreDir 'Migration.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'AppDedup.cs'), (Join-Path $coreDir 'ShortcutResolver.cs'), (Join-Path $coreDir 'RegistryScanner.cs'), (Join-Path $coreDir 'StoreAppScanner.cs'), (Join-Path $coreDir 'PortableScanner.cs'), (Join-Path $coreDir 'NativeScanner.cs'), (Join-Path $coreDir 'CategoryRules.cs'), (Join-Path $coreDir 'CategoryOverrides.cs'), (Join-Path $coreDir 'HiddenApps.cs'), (Join-Path $coreDir 'HideReason.cs'), (Join-Path $coreDir 'UsageStore.cs'), (Join-Path $testDir 'SearchMergeTest.cs')))
 
 Invoke-Suite 'TaskbarCreatedTest' $wpfRefs `
     @((Join-Path $testDir 'TaskbarCreatedTest.cs')) $uiModule
@@ -545,8 +576,9 @@ Write-Host '===== AcceptanceTest =====' -ForegroundColor Cyan
 $accExe = Join-Path $outDir 'AcceptanceTest.exe'
 $acceptanceSw = [System.Diagnostics.Stopwatch]::StartNew()
 $acceptanceStatus = 'passed'
+$accSources = @(Get-ChildItem $testDir -File -Filter 'AcceptanceTest*.cs' | ForEach-Object { $_.FullName })
 & $csc /nologo /target:exe /codepage:65001 ('/out:' + $accExe) $wpfRefs `
-    $uiDependencyResources ('/addmodule:' + $uiModule) (Join-Path $testDir 'AcceptanceTest.cs') 2>&1 |
+    $uiDependencyResources $script:pinyinResourceArg ('/addmodule:' + $uiModule) $accSources 2>&1 |
     Where-Object { $_ -notmatch 'warning CS' }
 if ($LASTEXITCODE -ne 0) {
     Write-Host '编译失败: AcceptanceTest' -ForegroundColor Red

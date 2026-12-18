@@ -368,7 +368,7 @@ namespace Clover
                 "★RefreshGlassSoon 里注入参数（启动路径）");
 
             // ApplyTheme（切主题）
-            Check(MethodBodyContains(srcDir, "PanelWindow.Ui.cs", "public void ApplyTheme()", "InjectGlassParams()"),
+            Check(MethodBodyContains(srcDir, "PanelWindow.Ui.Surfaces.cs", "public void ApplyTheme()", "InjectGlassParams()"),
                 "★ApplyTheme 里注入参数（切主题路径）");
 
             // ApplyGlassSetting（菜单开关）

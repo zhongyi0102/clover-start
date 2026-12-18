@@ -35,6 +35,8 @@ namespace Clover
                 Check(Autostart.TaskName == "CloverStart", "旧自启任务身份保持兼容");
                 string programSource = File.ReadAllText(Path.Combine(repository, "src", "ui", "Program.cs"));
                 Check(programSource.Contains("CloverStart_SingleInstance_7f3a9c"), "单实例身份不因品牌变化失效");
+                Check(!programSource.Contains("using Wpf.Ui") && programSource.Contains("UiDependencies.Ensure();"),
+                    "Program 引导期零 Wpf.Ui 类型引用，确保 AssemblyResolve 先行注册");
                 byte[] icon = File.ReadAllBytes(Path.Combine(repository, "res", "brand.ico"));
                 Check(BitConverter.ToUInt16(icon, 2) == 1 && BitConverter.ToUInt16(icon, 4) == 8, "ICO包含八个原生尺寸帧");
                 bool framesValid = true;
@@ -51,8 +53,22 @@ namespace Clover
                 }
                 Check(framesValid, "所有品牌ICO帧可实际解码且尺寸一致");
                 Assembly executable = Assembly.LoadFile(Path.Combine(repository, "app", "CloverStart.exe"));
-                Check(Array.IndexOf(executable.GetManifestResourceNames(), "CloverStart.brand.png") >= 0
-                    && Array.IndexOf(executable.GetManifestResourceNames(), "CloverStart.clover.png") >= 0, "新品牌嵌入且保留旧资源兼容");
+                string[] embeddedNames = executable.GetManifestResourceNames();
+                Check(Array.IndexOf(embeddedNames, "CloverStart.brand.png") >= 0
+                    && Array.IndexOf(embeddedNames, "CloverStart.clover.png") >= 0
+                    && Array.IndexOf(embeddedNames, "CloverStart.pinyin.bin") >= 0, "新品牌与二进制拼音表已嵌入且保留旧资源兼容");
+                long exeBytes = new FileInfo(Path.Combine(repository, "app", "CloverStart.exe")).Length;
+                long resBytes = Directory.GetFiles(Path.Combine(repository, "res"), "*", SearchOption.AllDirectories)
+                    .Sum(f => new FileInfo(f).Length);
+                Check(exeBytes <= 10L * 1024 * 1024, "单文件 EXE 体积保持在 10 MB 红线内");
+                Check(resBytes <= 2L * 1024 * 1024, "res 静态资源总体积保持在 2 MB 红线内");
+                bool coreWpfFree = Directory.GetFiles(Path.Combine(repository, "src", "core"), "*.cs", SearchOption.AllDirectories)
+                    .All(f =>
+                    {
+                        string src = File.ReadAllText(f);
+                        return !src.Contains("using System.Windows") && !src.Contains("using Wpf.Ui");
+                    });
+                Check(coreWpfFree, "src/core 递归扫描零 System.Windows 与 Wpf.Ui 依赖");
 
                 Ui.ApplyTheme(Ui.ThemeMode.Light);
                 Button button = new Button { Content = "操作", Padding = new Thickness(12, 6, 12, 6),

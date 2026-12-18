@@ -2,8 +2,15 @@ name: Windows CI
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-core-tests:
@@ -14,15 +21,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build and verify core layering
+      - name: Verify build and core layering (zero WPF in src/core)
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+          $sw.Stop()
+          $exe = Get-Item .\app\CloverStart.exe
+          Write-Host ("Build duration: {0:N2}s | EXE size: {1:N1} KB" -f $sw.Elapsed.TotalSeconds, ($exe.Length / 1KB))
+          "### Build Baseline`n- **Duration**: $([math]::Round($sw.Elapsed.TotalSeconds, 2))s`n- **Single-file EXE**: $([math]::Round($exe.Length / 1KB, 1)) KB" >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Run non-desktop tests
+      - name: Run non-desktop core test suites
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -CoreOnly
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\run-tests.ps1 -CoreOnly
 
-      - name: Upload test summary
+      - name: Publish core test summary
+        if: always()
+        shell: powershell
+        run: |
+          if (Test-Path .\tests\bin\test-summary.json) {
+            $s = Get-Content .\tests\bin\test-summary.json -Raw -Encoding UTF8 | ConvertFrom-Json
+            "### Core Test Summary`n- **Suites**: $($s.suites) (Passed: $($s.passed), Failed: $($s.failed))`n- **Assertions**: $($s.assertions)" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload test summary artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -31,4 +53,4 @@ jobs:
           if-no-files-found: warn
 
 # 真正创建 WPF 窗口、抢前台焦点或探测任务栏的套件依赖交互式桌面会话，
-# 不在 GitHub 托管 runner 中制造假失败；发布前在真实 Windows 桌面运行完整 run-tests.ps1。
+# 不在 GitHub 托管 runner 中制造假失败；发布前在真实 Windows 桌面运行完整 run-tests.ps1 与 tools/make-release.ps1。
