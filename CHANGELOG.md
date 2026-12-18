@@ -2,6 +2,13 @@
 
 本项目的所有重要变更都会记录在此文件。
 
+## v1.0.7 — 2026-12-18
+
+- **体积瘦身与二进制拼音表**：将 `PinyinData.cs`（140.7 KB）改为 83.5 KB 二进制嵌入资源 `res/pinyin.bin` 按需懒加载；移除未引用截图、压缩默认背景与 `clover.ico`（`res/` 瘦身 ~2.9 MB，单文件 EXE 降至 8,293 KB）；移除重复 `项目说明.md` 并归档历史日志。
+- **Core & UI 对称业务域分层**：将 `src/core/` 与 `src/ui/` 全面按 9 个清晰业务域目录归位，升级 `build.ps1`、`tests/run-tests.ps1` 与全部 UI 测试支持递归扫描与同名 partial 自动补齐。
+- **核心纯逻辑下沉与大文件拆解**：抽离零 WPF 依赖的 `PanelAppSorter`、`TileMenuSpec`、`PanelViewProjection`、`TileDragPlanner` 并全面接入线上 UI，新增 `TileMenuSpecTest` 进入 CI；拆分 `AppDedup`、`Settings`、`DesktopCleaner`、`SoftwareInventory`、`Ui`、`PanelWindow.Ui`、`AcceptanceTest` 与 `FileOpsTest`。
+- **工程门禁与压测基线**：新增 `.editorconfig`、升级 Windows CI 基线摘要、在 `ProjectContractTest` 固化体积/零 WPF/引导隔离红线（同步清掉 `TaskbarVisibility.cs` 残留引用）；30 轮 `ResourceStressTest` 零托管内存与 GDI/USER 句柄泄漏。
+
 ## v1.0.6 — 2026-12-15
 
 - **界面视觉重塑**：新增半透明玻璃底 `Ui.GlassStrip`，消除四个主页面与底栏的不透明白条；「软件管理」合并为统一圆角毛玻璃分栏容器，右侧采用横向概览行与无框细线分区，按钮整体轻量化；列表选中态去掉粗外框，改为柔和选中底 + 3px 主题色竖条。

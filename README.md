@@ -4,7 +4,7 @@
 
 应用集中，桌面清爽。归位是一个轻量级 Windows 启动器：在常用和全部打开应用，在软件管理查看已发现的安装实例，在桌面收纳集中存放桌面文档和网页入口。
 
-当前版本：**v1.0.6**。显示名称和图标已更新，内部程序名 `CloverStart.exe`、配置目录及旧开机自启身份保持兼容。
+当前版本：**v1.0.7**。显示名称和图标已更新，内部程序名 `CloverStart.exe`、配置目录及旧开机自启身份保持兼容。
 
 本版包含通透毛玻璃四页界面重构、同软件多入口自动归并、五列表格式启动项管理、「常用 / 全部」多维排序与吸顶 A–Z 索引、长期文件分类与桌面快捷方式手动拖入，以及后台文件操作、身份核对还原与迁移只读保护。完整变更见 [更新日志](CHANGELOG.md)。
 
@@ -12,7 +12,7 @@
 
 窗口宿主复用 MIT 许可的 WPF UI 4.3.0，不迁移运行环境；固定依赖及完整许可证嵌入单文件 EXE，源码构建会核对 SHA256。现有与未来新窗口须遵守 [开发约定](AGENTS.md) 的窗口分类和行为回归。混合DPI多显示器的实际拖动／Windows贴靠仍需人工验收。
 
-[下载最新版](https://github.com/zhongyi0102/clover-start/releases/latest) · [本版发布说明](docs/RELEASE-v1.0.6.md) · [产品规则](docs/PRODUCT-RULES.md) · [安全更新与退出使用](docs/UPGRADE.md)
+[下载最新版](https://github.com/zhongyi0102/clover-start/releases/latest) · [本版发布说明](docs/RELEASE-v1.0.7.md) · [产品规则](docs/PRODUCT-RULES.md) · [安全更新与退出使用](docs/UPGRADE.md)
 
 ## v1.0.6 核心亮点
 
@@ -48,7 +48,7 @@
 
 需要 Windows 10 / 11 和 .NET Framework 4.8。Windows 11 及较新的 Windows 10 通常已包含运行环境；程序不需要安装 SDK 或 NuGet 包。
 
-推荐下载 **CloverStart-v1.0.6.zip**，解压到有写入权限的独立目录，运行 `Launch.bat` 或 `app\CloverStart.exe`。不要放进 Windows、Program Files 等系统保护目录。
+推荐下载 **CloverStart-v1.0.7.zip**，解压到有写入权限的独立目录，运行 `Launch.bat` 或 `app\CloverStart.exe`。不要放进 Windows、Program Files 等系统保护目录。
 
 也提供单文件 `CloverStart.exe`，图标与许可证已嵌入程序，可独立启动。但完整 ZIP 包包含更新脚本、资源和使用说明，适合首次使用或更新已有安装。
 
@@ -283,11 +283,11 @@ Get-Process -Name CloverStart -ErrorAction SilentlyContinue | Stop-Process -Forc
 
 自动测试涵盖应用角色、搜索、常用、局部更新、窗口布局、键盘交互、文件图标，以及隔离临时目录中的安全更新、并发配置保存、文件身份核对、部分搬运、迁移只读、后台响应和失败回退。
 
-自动测试不能代替真实多显示器／混合 DPI、动态视频驱动差异、Office 占用文件、公共桌面及已有安装全流程验收。本版仍有人工项未完成，具体见 [本版发布说明](docs/RELEASE-v1.0.6.md) 与 [发布清单](docs/RELEASE-CHECKLIST.md)。本文不再使用旧版截图作为当前版本效果。
+自动测试不能代替真实多显示器／混合 DPI、动态视频驱动差异、Office 占用文件、公共桌面及已有安装全流程验收。本版仍有人工项未完成，具体见 [本版发布说明](docs/RELEASE-v1.0.7.md) 与 [发布清单](docs/RELEASE-CHECKLIST.md)。本文不再使用旧版截图作为当前版本效果。
 
 - [产品规则](docs/PRODUCT-RULES.md)：当前行为的统一约定。
 - [安全更新与退出使用](docs/UPGRADE.md)：更新、程序回退、文件保留与停用步骤。
-- [发布说明](docs/RELEASE-v1.0.6.md) 与 [更新日志](CHANGELOG.md)：本版变化和近期记录（更早版本见 [历史归档](docs/CHANGELOG-ARCHIVE.md)）。
+- [发布说明](docs/RELEASE-v1.0.7.md) 与 [更新日志](CHANGELOG.md)：本版变化和近期记录（更早版本见 [历史归档](docs/CHANGELOG-ARCHIVE.md)）。
 
 ## 许可证
 
