@@ -268,11 +268,10 @@ namespace Clover
                     for (int i = 0; i < 8 && d != null; i++)
                     {
                         string ui = Path.Combine(d, "src", "ui");
-                        string nav = Path.Combine(ui, "PanelWindow.Nav.cs");
-                        if (File.Exists(nav))
+                        if (Directory.Exists(ui) && Directory.GetFiles(ui, "PanelWindow.Nav.cs", SearchOption.AllDirectories).Length > 0)
                         {
                             List<string> chunks = new List<string>();
-                            foreach (string p in Directory.GetFiles(ui, "PanelWindow*.cs"))
+                            foreach (string p in Directory.GetFiles(ui, "PanelWindow*.cs", SearchOption.AllDirectories))
                                 chunks.Add(File.ReadAllText(p));
                             return string.Join("\n", chunks.ToArray());
                         }

@@ -282,7 +282,7 @@ namespace Clover
             }
 
             StringBuilder searchSrc = new StringBuilder();
-            foreach (string sf in Directory.GetFiles(Path.Combine(root, "src", "ui"), "SearchResultList*.cs"))
+            foreach (string sf in Directory.GetFiles(Path.Combine(root, "src", "ui"), "SearchResultList*.cs", SearchOption.AllDirectories))
                 searchSrc.AppendLine(File.ReadAllText(sf, Encoding.UTF8));
             string text = searchSrc.ToString();
             Check(text.IndexOf("ResultDetail(r)", StringComparison.Ordinal) >= 0,
@@ -395,8 +395,8 @@ namespace Clover
                 return;
             }
 
-            string path = Path.Combine(root, "src", "ui", "SearchResultList.cs");
-            if (!File.Exists(path))
+            string[] srFiles = Directory.GetFiles(Path.Combine(root, "src", "ui"), "SearchResultList*.cs", SearchOption.AllDirectories);
+            if (srFiles.Length == 0)
             {
                 Console.WriteLine("      跳过：找不到 SearchResultList.cs");
                 Console.WriteLine();
@@ -404,7 +404,7 @@ namespace Clover
             }
 
             StringBuilder searchSrc2 = new StringBuilder();
-            foreach (string sf in Directory.GetFiles(Path.Combine(root, "src", "ui"), "SearchResultList*.cs"))
+            foreach (string sf in srFiles)
                 searchSrc2.AppendLine(File.ReadAllText(sf, Encoding.UTF8));
             string text = searchSrc2.ToString();
 

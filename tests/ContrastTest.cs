@@ -307,7 +307,7 @@ namespace Clover
             if (srcDir != null)
             {
                 string uiDir = Path.Combine(srcDir, "ui");
-                string[] files = Directory.Exists(uiDir) ? Directory.GetFiles(uiDir, "GlassBackdrop*.cs") : new string[0];
+                string[] files = Directory.Exists(uiDir) ? Directory.GetFiles(uiDir, "GlassBackdrop*.cs", SearchOption.AllDirectories) : new string[0];
                 if (files.Length > 0)
                 {
                     StringBuilder sb = new StringBuilder();

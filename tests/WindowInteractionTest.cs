@@ -153,11 +153,14 @@ namespace Clover
                 w = AppWindows.Create(AppWindowKind.Recovery); Check(!(w is Wpf.Ui.Controls.FluentWindow), "异常恢复保留无第三方组件的最小原生兜底"); w.Close();
 
                 string repo = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
-                string[] sources = Directory.GetFiles(Path.Combine(repo, "src", "ui"), "*.cs");
+                string[] sources = Directory.GetFiles(Path.Combine(repo, "src", "ui"), "*.cs", SearchOption.AllDirectories);
                 Check(sources.Where(p => Path.GetFileName(p) != "AppWindows.cs").All(p => !System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(p), @"new\s+Window\s*[(\{]")),
                     "所有现有及未来普通窗口禁止绕过统一类型工厂");
                 foreach (string name in new[] { "PanelWindow.cs", "TriggerWindow.cs", "StartButtonWindow.cs", "MiniTaskbarWindow.cs" })
-                    Check(File.ReadAllText(Path.Combine(repo, "src", "ui", name)).Contains("AppWindowKind.Overlay"), "专用悬浮类型登记：" + name);
+                {
+                    string match = sources.FirstOrDefault(p => string.Equals(Path.GetFileName(p), name, StringComparison.OrdinalIgnoreCase));
+                    Check(match != null && File.ReadAllText(match).Contains("AppWindowKind.Overlay"), "专用悬浮类型登记：" + name);
+                }
             }
             catch (Exception ex) { Check(false, "窗口回归异常：" + ex); }
             finally

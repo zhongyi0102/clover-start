@@ -2148,7 +2148,7 @@ namespace Clover
             {
                 string srcDir = FindSourceDir();
                 if (srcDir == null) return "找不到 src 目录";
-                string[] appFiles = Directory.GetFiles(Path.Combine(srcDir, "ui"), "AppearanceDialog*.cs");
+                string[] appFiles = Directory.GetFiles(Path.Combine(srcDir, "ui"), "AppearanceDialog*.cs", SearchOption.AllDirectories);
                 if (appFiles.Length == 0) return "找不到 AppearanceDialog.cs";
                 StringBuilder sbApp = new StringBuilder();
                 foreach (string af in appFiles) sbApp.AppendLine(File.ReadAllText(af, Encoding.UTF8));
@@ -2195,7 +2195,7 @@ namespace Clover
             {
                 string srcDir = FindSourceDir();
                 if (srcDir == null) return "找不到 src 目录";
-                string[] settingsFiles = Directory.GetFiles(Path.Combine(srcDir, "ui"), "SettingsWindow*.cs");
+                string[] settingsFiles = Directory.GetFiles(Path.Combine(srcDir, "ui"), "SettingsWindow*.cs", SearchOption.AllDirectories);
                 if (settingsFiles.Length == 0) return "找不到 SettingsWindow.cs";
                 StringBuilder sbSettings = new StringBuilder();
                 foreach (string sf in settingsFiles) sbSettings.AppendLine(File.ReadAllText(sf, Encoding.UTF8));
@@ -2219,9 +2219,9 @@ namespace Clover
                     return "区块定位没用锚点（写死像素偏移会错位）";
 
                 // 三选一弹窗：默认项 + 数量文案
-                string dlgPath = Path.Combine(srcDir, "ui", "DeskRootDialog.cs");
-                if (!File.Exists(dlgPath)) return "找不到 DeskRootDialog.cs";
-                string dlg = File.ReadAllText(dlgPath, Encoding.UTF8);
+                string[] dlgHits = Directory.GetFiles(Path.Combine(srcDir, "ui"), "DeskRootDialog.cs", SearchOption.AllDirectories);
+                if (dlgHits.Length == 0) return "找不到 DeskRootDialog.cs";
+                string dlg = File.ReadAllText(dlgHits[0], Encoding.UTF8);
                 if (dlg.IndexOf("DefaultChoice = Choice.Migrate", StringComparison.Ordinal) < 0)
                     return "三选一弹窗的默认项不是「搬过去」";
                 if (dlg.IndexOf("BuildCountText", StringComparison.Ordinal) < 0)

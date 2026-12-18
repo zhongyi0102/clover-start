@@ -267,12 +267,12 @@ namespace Clover
         static void TestWiring()
         {
             string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
-            string ui = File.ReadAllText(Path.Combine(root, "src", "ui", "PanelWindow.Appearance.cs"));
+            string ui = File.ReadAllText(Directory.GetFiles(Path.Combine(root, "src", "ui"), "PanelWindow.Appearance.cs", SearchOption.AllDirectories)[0]);
             Check(!ui.Contains("settings.Save(") && !ui.Contains("settings.Theme ="), "automatic runtime does not overwrite persisted settings");
             Check(ui.Contains("TimeSpan.FromSeconds(3)") && ui.Contains("appearanceTimer.Stop()"), "sampling throttled and disposed");
             Check(!ui.Contains("Reload(") && !ui.Contains("RenderTiles("), "appearance does not reload lists");
             System.Text.StringBuilder dlgSb = new System.Text.StringBuilder();
-            foreach (string df in Directory.GetFiles(Path.Combine(root, "src", "ui"), "AppearanceDialog*.cs"))
+            foreach (string df in Directory.GetFiles(Path.Combine(root, "src", "ui"), "AppearanceDialog*.cs", SearchOption.AllDirectories))
                 dlgSb.AppendLine(File.ReadAllText(df));
             string dialog = dlgSb.ToString();
             Check(dialog.Contains("Content = \"自动适配壁纸\"") && dialog.Contains("manualSettings.Click"), "explicit automatic/manual mode action");

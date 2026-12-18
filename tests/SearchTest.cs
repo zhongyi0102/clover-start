@@ -276,7 +276,8 @@ namespace Clover
             string srcDir = FindSourceDir();
             if (srcDir != null)
             {
-                string path = System.IO.Path.Combine(srcDir, "core", "SystemSearch.cs");
+                string[] ssHits = System.IO.Directory.GetFiles(System.IO.Path.Combine(srcDir, "core"), "SystemSearch.cs", System.IO.SearchOption.AllDirectories);
+                string path = ssHits.Length > 0 ? ssHits[0] : "";
                 if (System.IO.File.Exists(path))
                 {
                     string text = System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8);

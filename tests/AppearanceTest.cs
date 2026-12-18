@@ -310,7 +310,8 @@ namespace Clover
                 return;
             }
 
-            string path = Path.Combine(srcDir, "ui", "AppearanceDialog.cs");
+            string[] appDlgHits = Directory.GetFiles(Path.Combine(srcDir, "ui"), "AppearanceDialog.cs", SearchOption.AllDirectories);
+            string path = appDlgHits.Length > 0 ? appDlgHits[0] : "";
             if (!File.Exists(path))
             {
                 Console.WriteLine("      跳过：找不到 AppearanceDialog.cs");
@@ -415,8 +416,9 @@ namespace Clover
         {
             try
             {
-                string path = Path.Combine(srcDir, "ui", file);
-                if (!File.Exists(path)) return false;
+                string[] hits = Directory.GetFiles(Path.Combine(srcDir, "ui"), file, SearchOption.AllDirectories);
+                if (hits.Length == 0) return false;
+                string path = hits[0];
                 string text = File.ReadAllText(path, Encoding.UTF8);
 
                 int sig = text.IndexOf(signature, StringComparison.Ordinal);
