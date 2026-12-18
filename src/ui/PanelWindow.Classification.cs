@@ -83,7 +83,7 @@ namespace Clover
         }
 
         int VisibleAppCount()
-        { return catalog == null ? 0 : catalog.Apps.FindAll(a => !a.Hidden && !a.ExcludedEntry && a.Role != AppRole.Computer).Count; }
+        { return catalog == null ? 0 : PanelViewProjection.CountVisibleApps(catalog.Apps); }
 
         internal void TestClassification(string path, AppRole role) { SetClassification(FindAppByPath(path), role); }
         internal AppRole TestClassificationOf(string path) { return FindAppByPath(path).Role; }

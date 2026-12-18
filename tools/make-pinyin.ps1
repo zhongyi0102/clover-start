@@ -1,32 +1,30 @@
-﻿# 生成 src\core\PinyinData.cs：汉字 -> 无调拼音 映射表。
+﻿# 生成 res\pinyin.bin：汉字 -> 无调拼音 紧凑二进制映射表（构建时作为 EmbeddedResource 嵌入程序集）。
 #
 # 数据来源：pinyin-pro（https://github.com/zh-lx/pinyin-pro）
 #   MIT License, Copyright (c) 2022-present zh-lx
 #   取它的单字字典 dist/esm/data/dict1.mjs，用 tools\pinyin-data\extract.mjs
-#   导出成 pinyin-table.txt（每行「码位 无调拼音」），再由本脚本压成 C# 数组。
+#   导出成 pinyin-table.txt（每行「码位 无调拼音」），再由本脚本编成二进制表。
 #
-# 之所以换掉原来的 Windows 系统字库（chs_singlechar_pinyin.dat）：那是微软的
-# 专有数据，把它派生的字表编译进 MIT 项目再公开分发有版权风险。
-#
-# 这个文件把两万多个汉字压成两个 int 数组（码位增量 + 音节下标），
-# 编译进程序后用于搜索框的拼音匹配（全拼 weixin / 首字母 wx）。
+# 二进制格式（Little-Endian）：
+#   [4B magic "CLPY"]
+#   [2B uint16 version = 1]
+#   [2B uint16 syllableCount]
+#   syllableCount × ([1B len][len B ASCII syllable])
+#   [4B int32 entryCount]
+#   entryCount × ([2B uint16 codeDelta][2B uint16 syllableIndex])
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-pinyin.ps1
-# 需要先准备好 tools\pinyin-data\pinyin-table.txt（生成方式见该目录 README）。
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$outFile = Join-Path $root 'src\core\PinyinData.cs'
+$outFile = Join-Path $root 'res\pinyin.bin'
 $tableFile = Join-Path $PSScriptRoot 'pinyin-data\pinyin-table.txt'
 
-# ---------------- 1. 读取拼音数据 ----------------
 $table = [System.Collections.Generic.Dictionary[int, string]]::new()
-
 if (-not (Test-Path $tableFile)) {
     throw "找不到 $tableFile。先按 tools\pinyin-data\README.md 生成它，再跑本脚本。"
 }
 
-# 每行「码位 拼音」，如：20320 ni
 foreach ($line in Get-Content $tableFile -Encoding UTF8) {
     $t = $line.Trim()
     if ($t.Length -eq 0 -or $t.StartsWith('#')) { continue }
@@ -34,6 +32,7 @@ foreach ($line in Get-Content $tableFile -Encoding UTF8) {
     if ($sp -le 0) { continue }
     $code = 0
     if (-not [int]::TryParse($t.Substring(0, $sp), [ref]$code)) { continue }
+    if ($code -le 0 -or $code -gt 0xFFFF) { continue }
     $py = $t.Substring($sp + 1).Trim()
     if ($py -notmatch '^[a-z]+$') { continue }
     if ($py.Length -lt 1 -or $py.Length -gt 7) { continue }
@@ -41,78 +40,46 @@ foreach ($line in Get-Content $tableFile -Encoding UTF8) {
 }
 
 if ($table.Count -eq 0) { throw "拼音表为空：$tableFile" }
-"数据来源: $tableFile"
 
-# ---------------- 2. 音节表（去声调） ----------------
 $syllableSet = New-Object System.Collections.Generic.SortedSet[string]
 foreach ($py in $table.Values) { [void]$syllableSet.Add($py) }
 $syllables = @($syllableSet)
 $syllIndex = @{}
 for ($k = 0; $k -lt $syllables.Count; $k++) { $syllIndex[$syllables[$k]] = $k }
 
-# ---------------- 3. 生成紧凑数据 ----------------
-# 按码位升序，用「相对前一个字的码位增量」+「音节下标」两个 int 数组表达
-$sorted = $table.GetEnumerator() | Sort-Object { $_.Key }
-$codes = New-Object System.Collections.Generic.List[int]
-$pys = New-Object System.Collections.Generic.List[int]
-$prev = 0
-foreach ($kv in $sorted) {
-    $code = [int]$kv.Key
-    $codes.Add($code - $prev)
-    $pys.Add($syllIndex[$kv.Value])
-    $prev = $code
-}
+$sorted = @($table.GetEnumerator() | Sort-Object { $_.Key })
 
-function Write-IntArray($sb, $name, $values, $comment) {
-    [void]$sb.AppendLine("        /// <summary>$comment</summary>")
-    [void]$sb.AppendLine("        public static readonly int[] $name = new int[]")
-    [void]$sb.AppendLine('        {')
-    $line = '            '
-    for ($k = 0; $k -lt $values.Count; $k++) {
-        $piece = $values[$k].ToString() + ','
-        if (($line.Length + $piece.Length) -gt 110) {
-            [void]$sb.AppendLine($line.TrimEnd())
-            $line = '            '
-        }
-        $line += $piece
+$dir = Split-Path -Parent $outFile
+if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+
+$ms = New-Object System.IO.MemoryStream
+$bw = New-Object System.IO.BinaryWriter($ms, [System.Text.Encoding]::ASCII)
+try {
+    $bw.Write([System.Text.Encoding]::ASCII.GetBytes('CLPY'))
+    $bw.Write([uint16]1)
+    $bw.Write([uint16]$syllables.Count)
+    foreach ($s in $syllables) {
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($s)
+        $bw.Write([byte]$bytes.Length)
+        $bw.Write($bytes)
     }
-    if ($line.Trim().Length -gt 0) { [void]$sb.AppendLine($line.TrimEnd()) }
-    [void]$sb.AppendLine('        };')
-    [void]$sb.AppendLine()
-}
-
-$sb = New-Object System.Text.StringBuilder
-[void]$sb.AppendLine('// 由 tools\make-pinyin.ps1 自动生成，请勿手工编辑。')
-[void]$sb.AppendLine('// 汉字 -> 无调拼音映射，用于面板搜索的拼音匹配（全拼与首字母）。')
-[void]$sb.AppendLine('// 数据来源：pinyin-pro（MIT License, Copyright (c) 2022-present zh-lx）')
-[void]$sb.AppendLine('//   https://github.com/zh-lx/pinyin-pro')
-[void]$sb.AppendLine('namespace Clover')
-[void]$sb.AppendLine('{')
-[void]$sb.AppendLine('    static class PinyinData')
-[void]$sb.AppendLine('    {')
-[void]$sb.AppendLine('        /// <summary>所有无调音节（升序）。</summary>')
-[void]$sb.AppendLine('        public static readonly string[] Syllables = new string[]')
-[void]$sb.AppendLine('        {')
-$line = '            '
-for ($k = 0; $k -lt $syllables.Count; $k++) {
-    $piece = '"' + $syllables[$k] + '",'
-    if (($line.Length + $piece.Length) -gt 110) {
-        [void]$sb.AppendLine($line.TrimEnd())
-        $line = '            '
+    $bw.Write([int32]$sorted.Count)
+    $prev = 0
+    foreach ($kv in $sorted) {
+        $code = [int]$kv.Key
+        $delta = $code - $prev
+        if ($delta -lt 0 -or $delta -gt 65535) { throw "code delta out of uint16 range: $delta" }
+        $bw.Write([uint16]$delta)
+        $bw.Write([uint16]$syllIndex[$kv.Value])
+        $prev = $code
     }
-    $line += $piece
+    $bw.Flush()
+    [System.IO.File]::WriteAllBytes($outFile, $ms.ToArray())
+} finally {
+    $bw.Dispose()
+    $ms.Dispose()
 }
-if ($line.Trim().Length -gt 0) { [void]$sb.AppendLine($line.TrimEnd()) }
-[void]$sb.AppendLine('        };')
-[void]$sb.AppendLine()
 
-Write-IntArray $sb 'CodeDelta' $codes '汉字码位相对前一个字的增量（升序），与 PinyinIndex 一一对应。'
-Write-IntArray $sb 'PinyinIndex' $pys '每个汉字对应的 Syllables 下标。'
-
-[void]$sb.AppendLine('    }')
-[void]$sb.AppendLine('}')
-
-[System.IO.File]::WriteAllText($outFile, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 "生成 $outFile"
 "音节数: $($syllables.Count)   汉字数: $($sorted.Count)"
 "文件大小: " + [math]::Round((Get-Item $outFile).Length / 1KB, 1) + " KB"

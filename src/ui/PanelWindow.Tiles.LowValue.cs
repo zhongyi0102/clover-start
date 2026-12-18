@@ -31,16 +31,7 @@ namespace Clover
         static void SplitLowValueSegment(List<AppItem> list, bool collapseLow,
             out List<AppItem> normalPart, out List<AppItem> lowPart)
         {
-            normalPart = new List<AppItem>();
-            lowPart = new List<AppItem>();
-            if (list == null) return;
-
-            foreach (AppItem app in list)
-            {
-                if (app == null || app.Hidden || app.ExcludedEntry || app.Role == AppRole.Computer) continue;
-                if (!app.LowValue) normalPart.Add(app);
-                else if (!collapseLow) lowPart.Add(app);
-            }
+            PanelViewProjection.SplitLowValueSegment(list, collapseLow, out normalPart, out lowPart);
         }
 
 

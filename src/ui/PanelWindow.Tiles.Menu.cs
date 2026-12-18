@@ -32,18 +32,11 @@ namespace Clover
         /// </summary>
         List<AppItem> LowValueApps()
         {
-            List<AppItem> list = new List<AppItem>();
             try
             {
-                if (catalog == null) return list;
-                foreach (AppItem a in catalog.Apps)
-                {
-                    if (a == null || a.Hidden || a.ExcludedEntry || a.Role == AppRole.Computer) continue;
-                    if (a.LowValue) list.Add(a);
-                }
+                return catalog == null ? new List<AppItem>() : PanelViewProjection.CollectLowValueApps(catalog.Apps);
             }
-            catch (Exception ex) { Ui.LogError(ex, "收集低价值应用"); }
-            return list;
+            catch (Exception ex) { Ui.LogError(ex, "收集低价值应用"); return new List<AppItem>(); }
         }
 
         /// <summary>
@@ -311,10 +304,12 @@ namespace Clover
         void ShowTileMenu(AppItem a, Border sourceTile, bool keyboard = false)
         {
             if (a == null || string.IsNullOrEmpty(a.Path)) return;
+            TileMenuSpec.Snapshot spec = TileMenuSpec.Build(
+                a, current == "常用", IsCommonPinned(a), HasStoreLabel(a), IsInAllApps(a));
             ContextMenu cm = new ContextMenu();
 
             // ---- 同软件多入口快捷启动与默认切换 ----
-            if (a.EntryVariants != null && a.EntryVariants.Count >= 2)
+            if (spec.HasEntryVariants)
             {
                 foreach (AppEntryVariant v in a.EntryVariants)
                 {
@@ -329,7 +324,7 @@ namespace Clover
                     cm.Items.Add(runAlt);
                 }
 
-                MenuItem defaultSub = new MenuItem { Header = "默认启动入口（当前：" + (string.IsNullOrEmpty(a.DefaultEntryLabel) ? "原版" : a.DefaultEntryLabel) + "）" };
+                MenuItem defaultSub = new MenuItem { Header = "默认启动入口（当前：" + spec.DefaultEntryLabel + "）" };
                 foreach (AppEntryVariant v in a.EntryVariants)
                 {
                     AppEntryVariant captured = v;
@@ -372,7 +367,7 @@ namespace Clover
             };
             cm.Items.Add(copyPath);
 
-            if (!AppPaths.IsShellPath(a.Path))
+            if (spec.CanRunAsAdmin)
             {
                 MenuItem runAdmin = new MenuItem { Header = "以管理员身份运行" };
                 runAdmin.Click += delegate { LaunchAsAdmin(a); };
@@ -381,7 +376,7 @@ namespace Clover
             MenuItem entries = new MenuItem { Header = "启动入口…", IsEnabled = !string.IsNullOrEmpty(LaunchEntries.Target(a)), ToolTip = "查看正式入口、核对汉化／第三方启动器；仅支持本地EXE，不设置默认或自启" };
             entries.Click += delegate { HandoffToWorkspace(delegate { LaunchEntryWindow.Open(baseDir, a, delegate { CatalogPreloader.Invalidate(); RefreshCatalogQuiet(); }, catalog.Apps); }); };
             cm.Items.Add(entries);
-            if (IsInAllApps(a))
+            if (spec.ShowSoftwareDetails)
             {
                 var software = new MenuItem { Header = "软件详情…" };
                 software.Click += delegate { OpenSoftwareForTile(a); };

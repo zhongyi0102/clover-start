@@ -50,123 +50,24 @@ namespace Clover
             ShowToast("已恢复「全部」自动排序");
         }
 
-        static string CommonSortLabel(string mode)
-        {
-            if (mode == "recent") return "最近打开";
-            if (mode == "frequent") return "历史高频";
-            return "智能综合";
-        }
-
-        static string RetentionLabel(int days)
-        {
-            return days <= 0 ? "不限" : days + " 天";
-        }
-
-        static string AllSortLabel(string mode)
-        {
-            if (mode == "frequent") return "使用频率";
-            if (mode == "installed") return "最近安装";
-            if (mode == "category") return "按分类分组";
-            return "名称 A–Z";
-        }
+        static string CommonSortLabel(string mode) { return PanelAppSorter.CommonSortLabel(mode); }
+        static string RetentionLabel(int days) { return PanelAppSorter.RetentionLabel(days); }
+        static string AllSortLabel(string mode) { return PanelAppSorter.AllSortLabel(mode); }
 
         int CompareCommonRecent(AppItem a, AppItem b, long nowTicks)
         {
-            string mode = EffectiveCommonSortMode();
-            if (mode == "recent")
-            {
-                int c = b.LastUsed.CompareTo(a.LastUsed);
-                if (c != 0) return c;
-                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-            }
-            if (mode == "frequent")
-            {
-                int c = b.Usage.CompareTo(a.Usage);
-                if (c == 0) c = b.LastUsed.CompareTo(a.LastUsed);
-                return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-            }
-            int smart = usage == null ? 0 : RecentDays(b, nowTicks).CompareTo(RecentDays(a, nowTicks));
-            if (smart == 0 && usage != null) smart = RecentCount(b, nowTicks).CompareTo(RecentCount(a, nowTicks));
-            if (smart == 0) smart = b.LastUsed.CompareTo(a.LastUsed);
-            return smart != 0 ? smart : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            return PanelAppSorter.CompareCommonRecent(
+                a, b, EffectiveCommonSortMode(),
+                usage == null ? (Func<AppItem, int>)null : item => RecentDays(item, nowTicks),
+                usage == null ? (Func<AppItem, int>)null : item => RecentCount(item, nowTicks));
         }
 
         int CompareAllApps(AppItem x, AppItem y)
         {
-            // 低价值始终沉底
-            if (x.LowValue != y.LowValue) return x.LowValue ? 1 : -1;
-
-            string mode = EffectiveAllSortMode();
-            if (!x.LowValue && mode == "frequent")
-            {
-                int u = y.Usage.CompareTo(x.Usage);
-                if (u != 0) return u;
-                int l = y.LastUsed.CompareTo(x.LastUsed);
-                if (l != 0) return l;
-            }
-            else if (!x.LowValue && mode == "installed")
-            {
-                int t = InstallTimeTicks(y).CompareTo(InstallTimeTicks(x));
-                if (t != 0) return t;
-            }
-            else if (!x.LowValue && mode == "category")
-            {
-                int catCmp = AllCategoryRank(x).CompareTo(AllCategoryRank(y));
-                if (catCmp != 0) return catCmp;
-            }
-            else
-            {
-                int sourceOrder = HasStoreLabel(x).CompareTo(HasStoreLabel(y));
-                if (sourceOrder != 0) return sourceOrder;
-            }
-
-            int c = string.Compare(
-                Pinyin.SortKey(x.Name), Pinyin.SortKey(y.Name), StringComparison.Ordinal);
-            if (c != 0) return c;
-            return string.Compare(x.Path, y.Path, StringComparison.OrdinalIgnoreCase);
+            return PanelAppSorter.CompareAllApps(x, y, EffectiveAllSortMode(), HasStoreLabel, installTimeCache);
         }
 
-        long InstallTimeTicks(AppItem a)
-        {
-            if (a == null || string.IsNullOrEmpty(a.Path)) return 0;
-            long cached;
-            if (installTimeCache.TryGetValue(a.Path, out cached)) return cached;
-
-            long ticks = 0;
-            if (!string.IsNullOrEmpty(a.InstallDate) && a.InstallDate.Length >= 8)
-            {
-                DateTime dt;
-                if (DateTime.TryParseExact(a.InstallDate.Substring(0, 8), "yyyyMMdd",
-                    CultureInfo.InvariantCulture, DateTimeStyles.None, out dt))
-                    ticks = dt.Ticks;
-            }
-            if (ticks == 0 && !AppPaths.IsShellPath(a.Path))
-            {
-                try
-                {
-                    if (File.Exists(a.Path)) ticks = File.GetCreationTimeUtc(a.Path).Ticks;
-                }
-                catch { }
-            }
-            installTimeCache[a.Path] = ticks;
-            return ticks;
-        }
-
-        static string AllCategoryLabel(AppItem a)
-        {
-            if (a == null) return "其他";
-            if (HasStoreLabel(a)) return "微软商店";
-            return string.IsNullOrWhiteSpace(a.Category) ? "其他" : a.Category;
-        }
-
-        static int AllCategoryRank(AppItem a)
-        {
-            string label = AllCategoryLabel(a);
-            if (label == "微软商店") return 98;
-            for (int i = 0; i < Catalog.DefaultOrder.Length; i++)
-                if (string.Equals(Catalog.DefaultOrder[i], label, StringComparison.Ordinal)) return i;
-            return label == "其他" ? 99 : 50;
-        }
+        static string AllCategoryLabel(AppItem a) { return PanelAppSorter.AllCategoryLabel(a, HasStoreLabel); }
 
         void AttachCommonSortControls(Grid row)
         {
@@ -294,17 +195,7 @@ namespace Clover
             row.Children.Add(bar);
         }
 
-        static char InitialLetterOf(AppItem a)
-        {
-            if (a == null || string.IsNullOrWhiteSpace(a.Name)) return '#';
-            string key = Pinyin.SortKey(a.Name);
-            if (!string.IsNullOrEmpty(key))
-            {
-                char ch = char.ToUpperInvariant(key[0]);
-                if (ch >= 'A' && ch <= 'Z') return ch;
-            }
-            return '#';
-        }
+        static char InitialLetterOf(AppItem a) { return PanelAppSorter.InitialLetterOf(a); }
 
         Border MakeAlphaJumpBar(List<AppItem> activeApps, int activeCount)
         {

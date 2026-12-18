@@ -493,19 +493,13 @@ namespace Clover
                 if (showingCommon) target = ClampDragInsertion(a, target);
 
                 List<AppItem> newOrder = new List<AppItem>(renderedApps);
-                AppItem moved = newOrder[from];
-                newOrder.RemoveAt(from);
-
-                // 目标下标是"移除前"的位置，移除后要修正：
-                // 若目标在源之后，删掉源会让目标前移一位
+                // 目标下标是"移除前"的位置，移除后要修正：若目标在源之后，删掉源会让目标前移一位
                 if (target > from) target--;
                 if (target < 0) target = 0;
-                if (target > newOrder.Count) target = newOrder.Count;
+                if (target >= newOrder.Count) target = newOrder.Count - 1;
 
                 // 插入线紧邻原位置时，修正后的目标仍是原下标；不要触发布局或写盘。
-                if (target == from) return;
-
-                newOrder.Insert(target, moved);
+                if (!TileDragPlanner.ApplyReorder(newOrder, from, target)) return;
 
                 if (showingCommon) RegroupCommonPins(newOrder);
                 // 全部仍保持角色与商店分区。

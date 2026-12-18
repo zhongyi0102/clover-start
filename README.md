@@ -283,12 +283,11 @@ Get-Process -Name CloverStart -ErrorAction SilentlyContinue | Stop-Process -Forc
 
 自动测试涵盖应用角色、搜索、常用、局部更新、窗口布局、键盘交互、文件图标，以及隔离临时目录中的安全更新、并发配置保存、文件身份核对、部分搬运、迁移只读、后台响应和失败回退。
 
-自动测试不能代替真实多显示器／混合 DPI、动态视频驱动差异、Office 占用文件、公共桌面及已有安装全流程验收。本版仍有人工项未完成，具体见 [本版发布说明](docs/RELEASE-v1.0.5.md) 与 [发布清单](docs/RELEASE-CHECKLIST.md)。本文不再使用旧版截图作为当前版本效果。
+自动测试不能代替真实多显示器／混合 DPI、动态视频驱动差异、Office 占用文件、公共桌面及已有安装全流程验收。本版仍有人工项未完成，具体见 [本版发布说明](docs/RELEASE-v1.0.6.md) 与 [发布清单](docs/RELEASE-CHECKLIST.md)。本文不再使用旧版截图作为当前版本效果。
 
 - [产品规则](docs/PRODUCT-RULES.md)：当前行为的统一约定。
 - [安全更新与退出使用](docs/UPGRADE.md)：更新、程序回退、文件保留与停用步骤。
-- [发布说明](docs/RELEASE-v1.0.5.md) 与 [更新日志](CHANGELOG.md)：本版变化和历史记录。
-- [项目说明](https://github.com/zhongyi0102/clover-start/blob/v1.0.5/项目说明.md)：历史实现细节，涉及行为以当前产品规则为准。
+- [发布说明](docs/RELEASE-v1.0.6.md) 与 [更新日志](CHANGELOG.md)：本版变化和近期记录（更早版本见 [历史归档](docs/CHANGELOG-ARCHIVE.md)）。
 
 ## 许可证
 
