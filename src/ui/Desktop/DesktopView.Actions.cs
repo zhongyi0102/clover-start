@@ -165,6 +165,20 @@ namespace Clover
                         }
                         cm.Items.Add(pinTo);
                     }
+
+                    if (!Directory.Exists(it.FullPath))
+                    {
+                        string ext = DeskRuleQuickBuilder.NormalizeExtension(it.FullPath);
+                        if (!string.IsNullOrEmpty(ext) && !DeskRuleQuickBuilder.IsBlockedExtension(ext))
+                        {
+                            MenuItem ruleItem = new MenuItem { Header = "按扩展名沉淀归类规则（" + ext + "）" };
+                            ruleItem.Click += delegate
+                            {
+                                if (valid()) owner.QuickCreateOrganizeRuleForFile(it.FullPath);
+                            };
+                            cm.Items.Add(ruleItem);
+                        }
+                    }
                 }
 
                 MenuItem del = new MenuItem();

@@ -13,6 +13,7 @@
 param(
     [switch]$CoreOnly,
     [string[]]$Suite,
+    [string[]]$Domain,
     [switch]$Stress,
     [int]$StressCycles = 100
 )
@@ -73,6 +74,33 @@ foreach ($cf in (Get-ChildItem $coreDir -Recurse -File -Filter *.cs)) {
 $script:executed = 0
 $script:startedAt = Get-Date
 $script:results = @()
+$manifestPath = Join-Path $testDir 'suites.psd1'
+if (-not (Test-Path -LiteralPath $manifestPath)) { throw "missing suite manifest: $manifestPath" }
+$manifest = Import-PowerShellDataFile -Path $manifestPath
+$registeredInManifest = @($manifest.Values | ForEach-Object { $_ }) | Select-Object -Unique
+$declaredInScript = @(Select-String -Path $PSCommandPath -Pattern "^\s*Invoke-Suite '([A-Za-z0-9_]+)'" | ForEach-Object { $_.Matches[0].Groups[1].Value }) | Select-Object -Unique
+$unlistedSuites = @($declaredInScript | Where-Object { $registeredInManifest -notcontains $_ })
+if ($unlistedSuites.Count -gt 0) {
+    throw "tests/suites.psd1 缺少已登记的测试套件：$($unlistedSuites -join ', ')"
+}
+if ($Domain -and $Domain.Count -gt 0) {
+    $domainSuites = @()
+    foreach ($d in $Domain) {
+        $matchedKey = $null
+        foreach ($k in $manifest.Keys) {
+            if ($k -ieq $d) { $matchedKey = $k; break }
+        }
+        if (-not $matchedKey) {
+            throw "未知测试域: $d（可选：$($manifest.Keys -join ', ')）"
+        }
+        $domainSuites += @($manifest[$matchedKey])
+    }
+    if ($Suite -and $Suite.Count -gt 0) {
+        $Suite = @($Suite + $domainSuites | Select-Object -Unique)
+    } else {
+        $Suite = @($domainSuites | Select-Object -Unique)
+    }
+}
 $script:desktopSuites = @(
     'ResponsiveLayoutTest', 'ProjectContractTest', 'CommonPinTest', 'SoftwareManagementUiTest', 'DesktopWorkspaceTest', 'FileOperationReliabilityTest', 'WorkspaceSafetyTest', 'CrashGuardTest', 'OpenFolderTest', 'GlassBackdropTest', 'AppearanceTest', 'AutoAppearanceTest',
     'IconTest', 'FullscreenTest', 'TaskbarCreatedTest', 'TaskbarStabilityTest',
@@ -287,6 +315,9 @@ Invoke-Suite 'PinyinTest' $baseRefs `
     @((Join-Path $coreDir 'Pinyin.cs'), (Join-Path $testDir 'PinyinTest.cs'))
 Invoke-Suite 'TileMenuSpecTest' ($baseRefs + $webRef) `
     (@($catalogDeps) + @((Join-Path $coreDir 'TileMenuSpec.cs'), (Join-Path $coreDir 'PanelAppSorter.cs'), (Join-Path $coreDir 'TileDragPlanner.cs'), (Join-Path $testDir 'TileMenuSpecTest.cs')))
+
+Invoke-Suite 'CoreAcceptanceTest' ($baseRefs + $webRef) `
+    (@(Get-ChildItem $coreDir -Recurse -File -Filter *.cs | ForEach-Object { $_.FullName }) + @((Join-Path $testDir 'CoreAcceptanceTest.cs')))
 
 Invoke-Suite 'SettingsTest' ($baseRefs + $webRef) `
     @((Join-Path $coreDir 'Settings.cs'), (Join-Path $coreDir 'AppearancePresets.cs'), (Join-Path $coreDir 'JsonIO.cs'), (Join-Path $coreDir 'Log.cs'), (Join-Path $testDir 'SettingsTest.cs'))

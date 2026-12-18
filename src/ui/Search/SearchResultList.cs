@@ -89,8 +89,9 @@ namespace Clover
         internal bool HandleKey(Key key, bool inSearchBox)
         {
             if (host == null || (key != Key.Enter && key != Key.Up && key != Key.Down
-                && key != Key.Home && key != Key.End)) return false;
+                && key != Key.Home && key != Key.End && key != Key.Tab)) return false;
             if (inSearchBox && (key == Key.Home || key == Key.End)) return false;
+            if (key == Key.Tab && (!inSearchBox || Keyboard.Modifiers != ModifierKeys.None)) return false;
             List<Border> rows = new List<Border>();
             foreach (UIElement child in host.Children)
             {
@@ -98,6 +99,13 @@ namespace Clover
                 if (row != null && row.Tag is SearchResult) rows.Add(row);
             }
             int index = rows.FindIndex(row => row.IsKeyboardFocusWithin);
+            if (key == Key.Tab)
+            {
+                if (rows.Count == 0) return false;
+                rows[0].Focus();
+                rows[0].BringIntoView();
+                return true;
+            }
             if (key == Key.Enter)
             {
                 if (index < 0 && !inSearchBox) return false;
@@ -241,6 +249,7 @@ namespace Clover
         public Func<SearchResult, Action> SoftwareDetailsAction;
         public Action<AppItem, AppEntryVariant> EntryVariantSelected;
         public Action<AppItem, AppEntryVariant> EntryVariantLaunched;
+        public Action<string> BuiltInActionInvoked;
 
         /// <summary>
         /// 在已扫描的应用清单里匹配（支持中文/英文/全拼/首字母）。

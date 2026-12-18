@@ -498,6 +498,11 @@ namespace Clover
                     else if (pinnedFilesView != null && pinnedFilesView.IsSpecificPinnedCategory) HidePanel();
                     else if (!deskView.HandleKey(Key.Escape, Keyboard.Modifiers)) HidePanel();
                 }
+                else if (searchBox != null && searchBox.Text.Length > 0)
+                {
+                    searchBox.Clear();
+                    searchBox.Focus();
+                }
                 else HidePanel();
                 e.Handled = true;
             };

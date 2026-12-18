@@ -124,6 +124,23 @@ namespace Clover
             foreach (string p in paths) if (!string.IsNullOrWhiteSpace(p)) s.AddItem(p, category);
         }
 
+        internal void QuickCreateOrganizeRuleForFile(string filePath)
+        {
+            try
+            {
+                EnsureVirtualDesks();
+                string targetDesk = current;
+                if (virtualDesks != null && !virtualDesks.Desks.ContainsKey(targetDesk ?? ""))
+                {
+                    foreach (string key in virtualDesks.Desks.Keys) { targetDesk = key; break; }
+                }
+                DeskRuleQuickBuilder.Result res = DeskRuleQuickBuilder.AddExtensionRule(baseDir, filePath, targetDesk);
+                ShowToast(res.Message);
+                SetDeskNotice(res.Message);
+            }
+            catch (Exception ex) { Ui.LogError(ex, "沉淀整理规则"); }
+        }
+
         void PutBackToDesktopBatch(bool allItems = false)
         {
             try

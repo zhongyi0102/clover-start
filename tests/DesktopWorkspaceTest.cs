@@ -227,8 +227,9 @@ namespace Clover
                 int buttons = 0; Button deskMore = null;
                 foreach (UIElement element in toolbar.Children) { Button button = element as Button; if (button != null) { buttons++; deskMore = button; } }
                 Check(buttons == 2 && Get<Button>(panel, "deskBackButton") == null, "顶部仅收纳和更多，不再突出放回");
-                Check(deskMore != null && ((MenuItem)deskMore.ContextMenu.Items[0]).Header.ToString() == "桌面设置…"
-                    && ((MenuItem)deskMore.ContextMenu.Items[2]).Header.ToString() == "全部放回桌面…", "桌面设置归收纳且全部放回放在更多底部");
+                Check(deskMore != null && deskMore.ContextMenu != null && deskMore.ContextMenu.Items.Count >= 3
+                    && ((MenuItem)deskMore.ContextMenu.Items[0]).Header.ToString() == "桌面设置…"
+                    && ((MenuItem)deskMore.ContextMenu.Items[deskMore.ContextMenu.Items.Count - 1]).Header.ToString() == "全部放回桌面…", "桌面设置归收纳且全部放回放在更多底部");
                 OrganizeDialog hidden = new OrganizeDialog(panel, root, settings, null, panel, null, OrganizeDialog.Tab.Hidden);
                 Check(hidden.TestWindow.Title == "归位 · 已隐藏的应用", "隐藏管理独立标题");
                 hidden.TestWindow.Close();

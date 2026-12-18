@@ -65,6 +65,19 @@ namespace Clover
                 MenuItem configure = new MenuItem { Header = "桌面设置…" };
                 configure.Click += delegate { ShowDesktopSettings(); };
                 tools.Items.Add(configure);
+
+                MenuItem smartOrg = new MenuItem
+                {
+                    Header = "智能整理预览…",
+                    IsEnabled = !DeskLocationUnavailable && !DeskStorageReadOnly
+                };
+                smartOrg.Click += delegate { SmartOrganizeDesktop(); };
+                tools.Items.Add(smartOrg);
+
+                MenuItem rulesItem = new MenuItem { Header = "整理规则管理…" };
+                rulesItem.Click += delegate { ManageOrganizeRules(); };
+                tools.Items.Add(rulesItem);
+
                 tools.Items.Add(new Separator());
                 MenuItem all = new MenuItem { Header = "全部放回桌面…", IsEnabled = !DeskLocationUnavailable };
                 all.Click += delegate { if (!DeskTransferPending) PutBackToDesktopBatch(true); };

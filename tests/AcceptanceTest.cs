@@ -537,8 +537,20 @@ namespace Clover
                         return "桌面操作没有全部使用原生按钮：" + buttons.Count + " / " + labels.Count;
                     if (labels[0] != "收纳桌面" || labels[1] != "更多")
                         return "操作顺序或文字不对：" + string.Join(" / ", labels.ToArray());
-                    if (buttons[1].ContextMenu == null || buttons[1].ContextMenu.Items.Count != 3)
+                    if (buttons[1].ContextMenu == null)
                         return "桌面设置与全部放回没有归到更多";
+                    bool hasDeskSettings = false, hasPutBackAll = false, hasSmartOrganize = false, hasOrganizeRules = false;
+                    foreach (object miObj in buttons[1].ContextMenu.Items)
+                    {
+                        MenuItem mi = miObj as MenuItem;
+                        string h = mi == null ? "" : (mi.Header as string ?? "");
+                        if (h.IndexOf("桌面设置", StringComparison.Ordinal) >= 0) hasDeskSettings = true;
+                        if (h.IndexOf("全部放回桌面", StringComparison.Ordinal) >= 0) hasPutBackAll = true;
+                        if (h.IndexOf("智能整理", StringComparison.Ordinal) >= 0) hasSmartOrganize = true;
+                        if (h.IndexOf("整理规则", StringComparison.Ordinal) >= 0) hasOrganizeRules = true;
+                    }
+                    if (!hasDeskSettings || !hasPutBackAll || !hasSmartOrganize || !hasOrganizeRules)
+                        return "桌面设置、整理规则与全部放回没有完整归到更多";
                     for (int i = 0; i < labels.Count; i++)
                     {
                         string label = labels[i];

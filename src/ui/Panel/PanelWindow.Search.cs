@@ -85,11 +85,13 @@ namespace Clover
                     searchPinnedStore.Load();
                 }
                 List<PinnedFilesStore.Item> matched = searchPinnedStore.Query(PinnedFilesStore.AllCategory, query);
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (PinnedFilesStore.Item item in matched)
                 {
                     if (item == null || string.IsNullOrEmpty(item.Path)) continue;
                     bool exists = File.Exists(item.Path) || Directory.Exists(item.Path);
                     if (!exists) continue;
+                    seen.Add(AppPaths.Normalize(item.Path));
                     bool isDir = Directory.Exists(item.Path);
                     hits.Add(new SearchResult
                     {
@@ -100,9 +102,54 @@ namespace Clover
                         Source = "桌面收纳 · " + (string.IsNullOrEmpty(item.Category) ? "常驻" : item.Category)
                     });
                 }
+
+                // 同时检索已收纳到桌面文件夹里的真实文件（支持中文/拼音/首字母）
+                string deskDir = CurrentDeskFolder();
+                if (!string.IsNullOrEmpty(deskDir) && Directory.Exists(deskDir))
+                {
+                    int storedHits = 0;
+                    foreach (string entry in Directory.EnumerateFileSystemEntries(deskDir))
+                    {
+                        if (storedHits >= 12) break;
+                        string name = Path.GetFileName(entry);
+                        if (string.IsNullOrWhiteSpace(name) || !SearchRanking.Matches(name, query)) continue;
+                        if (!seen.Add(AppPaths.Normalize(entry))) continue;
+                        bool isDir = Directory.Exists(entry);
+                        hits.Add(new SearchResult
+                        {
+                            Name = name,
+                            Path = entry,
+                            IsFolder = isDir,
+                            Ext = isDir ? "" : Path.GetExtension(entry).ToLowerInvariant(),
+                            Source = "桌面收纳 · 已收纳"
+                        });
+                        storedHits++;
+                    }
+                }
+
+                // 补充高频内置快捷动作（收纳桌面 / 体检 / 启动项管理 / 外观 / 设置 / 扫描）
+                hits.AddRange(BuiltInActions.Match(query));
             }
             catch { }
             return hits;
+        }
+
+        void ExecuteBuiltInAction(string actionId)
+        {
+            if (string.IsNullOrEmpty(actionId)) return;
+            try
+            {
+                if (searchBox != null && searchBox.Text.Length > 0) searchBox.Clear();
+                if (actionId == "collect-desktop") { SwitchCategory(VirtualDesktopCategory); CollectDesktop(); }
+                else if (actionId == "health-check") ShowHealthCheckSheet();
+                else if (actionId == "startup-manager") HandoffToWorkspace(delegate { StartupManagerWindow.Open(this, null); });
+                else if (actionId == "software-tab") SwitchCategory(SoftwareCategory);
+                else if (actionId == "desk-tab") SwitchCategory(VirtualDesktopCategory);
+                else if (actionId == "appearance") HandoffToWorkspace(delegate { AppearanceDialog.Show(this, baseDir, settings, this, null); });
+                else if (actionId == "settings") HandoffToWorkspace(delegate { SettingsWindow.Open(trigger, settings, this, baseDir, SettingsWindow.Section.General); });
+                else if (actionId == "rescan-apps") { Rescan(); ShowToast("已重新扫描应用"); }
+            }
+            catch (Exception ex) { Ui.LogError(ex, "执行快捷动作"); }
         }
 
         void UpdateSearchFooter()

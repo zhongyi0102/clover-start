@@ -202,6 +202,10 @@ namespace Clover
                 openStartup.Click += delegate { HandoffToWorkspace(delegate { StartupManagerWindow.Open(this, null); }); };
                 menu.Items.Add(openStartup);
 
+                MenuItem healthCheck = new MenuItem { Header = "归位体检…" };
+                healthCheck.Click += delegate { ShowHealthCheckSheet(); };
+                menu.Items.Add(healthCheck);
+
                 MenuItem portableDirs = new MenuItem { Header = "便携软件扫描目录…" };
                 portableDirs.Click += delegate { ShowPortableRootsSheet(); };
                 menu.Items.Add(portableDirs);
@@ -412,6 +416,7 @@ namespace Clover
             // 而 SystemSearch 不包含已扫描清单。
             searchResults.CatalogProvider = delegate { return catalog == null ? null : catalog.Apps; };
             searchResults.PinnedFilesProvider = SearchPinnedFiles;
+            searchResults.BuiltInActionInvoked = ExecuteBuiltInAction;
             searchResults.EntryVariantLaunched = LaunchVariant;
             searchResults.EntryVariantSelected = delegate(AppItem app, AppEntryVariant variant)
             {
@@ -425,6 +430,7 @@ namespace Clover
             {
                 if (result == null) return false;
                 if (result.Source == "本地文件夹" || result.Source == "本地文件"
+                    || result.Source == BuiltInActions.SourceLabel
                     || (result.Source != null && result.Source.StartsWith("桌面收纳", StringComparison.Ordinal)))
                     return true;
                 if (AppClassification.IsNonAppEntry(result.Name, result.Path)) return false;

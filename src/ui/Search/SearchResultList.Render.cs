@@ -296,6 +296,11 @@ namespace Clover
             try
             {
                 if (!IsCurrentResult(r) || string.IsNullOrEmpty(r.Path)) return;
+                if (BuiltInActions.IsActionPath(r.Path))
+                {
+                    if (BuiltInActionInvoked != null) BuiltInActionInvoked(BuiltInActions.ActionIdOf(r.Path));
+                    return;
+                }
                 AppItem entry = CatalogEntry(r.Path);
                 if (LaunchEntries.IsCustom(entry))
                 {

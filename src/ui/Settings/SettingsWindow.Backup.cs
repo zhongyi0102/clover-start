@@ -129,6 +129,16 @@ namespace Clover
         {
             restorePreview.Children.Clear();
             restorePreview.Children.Add(SectionHeader("恢复预览", restorePlan.Folder));
+            int cfgCount = 0;
+            foreach (string key in restorePlan.Files.Keys)
+                if (!string.Equals(key, ProfileBackup.DeskLayout, StringComparison.OrdinalIgnoreCase)) cfgCount++;
+            string diffLine = "变更概览：" + cfgCount + " 份配置文件"
+                + (restorePlan.HasDesks ? " · 包含桌面收纳目录" : " · 不含桌面收纳目录")
+                + (checks.Count > 0 ? " · " + checks.Count + " 处路径待核对" : " · 所有路径均与本机匹配");
+            TextBlock diffSummary = Ui.T(diffLine, 12, Ui.Sub);
+            diffSummary.TextWrapping = TextWrapping.Wrap;
+            diffSummary.Margin = new Thickness(0, 0, 0, Ui.S.Xs);
+            restorePreview.Children.Add(diffSummary);
             var choices = new WrapPanel();
             var restoreSettings = BackupChoice("恢复面板设置", settingsCopy);
             var restoreFiles = BackupChoice("恢复收纳文件", filesCopy);
